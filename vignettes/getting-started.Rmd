@@ -13,14 +13,18 @@ knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
 
 This vignette shows the core workflow:
 
+This vignette is a compact walkthrough of the standard `fmriprepper` workflow. It focuses on plan construction and batch execution mechanics, not on explaining fMRIPrep preprocessing options.
+
+Workflow overview:
+
 1. Create a plan (engine, paths, subjects, resources).
-2. Validate the runtime and BIDS layout.
-3. Render commands (for inspection or logging).
-4. Generate a manifest and a Slurm array script for batch execution.
+2. Validate the runtime setup and perform a light BIDS sanity check.
+3. Render commands (for inspection, logging, or handoff).
+4. Write a manifest and (optionally) a Slurm array script for batch execution.
 
 ## Requirements
 
-You need:
+Prerequisites:
 
 - A BIDS dataset directory (the BIDS root contains `sub-*/` directories).
 - One execution mode:
