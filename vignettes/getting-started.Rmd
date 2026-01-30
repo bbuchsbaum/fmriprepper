@@ -1,0 +1,169 @@
+---
+title: "fmriprepper: plan, validate, render, and batch-run fMRIPrep"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{fmriprepper: plan, validate, render, and batch-run fMRIPrep}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+```
+
+This vignette shows the core workflow:
+
+1. Create a plan (engine, paths, subjects, resources).
+2. Validate the runtime and BIDS layout.
+3. Render commands (for inspection or logging).
+4. Generate a manifest and a Slurm array script for batch execution.
+
+## Requirements
+
+You need:
+
+- A BIDS dataset directory (the BIDS root contains `sub-*/` directories).
+- One execution mode:
+  - Native: `fmriprep` available on `PATH`, or
+  - Docker: `docker` and the `fmriprep-docker` wrapper, or
+  - Apptainer/Singularity: `apptainer` or `singularity` and an image (local `.sif` or a supported URI).
+
+## Create a plan
+
+Load the package:
+
+```{r}
+library(fmriprepper)
+```
+
+Create a plan and set the required paths:
+
+```{r}
+plan <- fmriprep()$
+  bids("/path/to/bids")$
+  out("/path/to/derivatives")$
+  work("/path/to/work/{subject}")
+```
+
+Notes:
+
+- `work()` is required for robust resume behavior.
+- `{subject}` (or `{sub}`) is replaced per subject when rendering commands and manifest rows.
+- Subject labels must be alphanumeric (e.g., `"01"`, `"ABC"`). Labels like `"../etc"` are rejected.
+
+## Choose an engine
+
+### Apptainer/Singularity
+
+```{r eval=FALSE}
+plan <- plan$engine_singularity(
+  image = "/path/to/fmriprep.sif",
+  runtime = "apptainer"
+)
+```
+
+### Docker
+
+```{r eval=FALSE}
+plan <- plan$engine_docker(image = "nipreps/fmriprep:latest")
+```
+
+### Native
+
+```{r eval=FALSE}
+plan <- plan$engine_native(binary = "fmriprep")
+```
+
+## Select subjects and resources
+
+Explicitly set subjects:
+
+```{r}
+plan <- plan$participant_labels(c("01", "02"))
+```
+
+Or rely on auto-discovery (BIDS root `sub-*/`) when generating a manifest or commands with `batch=TRUE`.
+
+Resource settings:
+
+```{r}
+plan <- plan$nprocs(16)$omp_nthreads(8)$mem_mb(32000)
+```
+
+All three must be positive integers.
+
+## Validate before you run
+
+Runtime validation checks the configured paths and the selected engine.
+
+```{r eval=FALSE}
+plan$validate_runtime(strict = TRUE, verbose = TRUE)
+```
+
+Light BIDS validation checks for:
+
+- `dataset_description.json`
+- subject directories under the BIDS root
+- at least one T1w per subject (and at least one BOLD per subject unless `anat-only` is set)
+
+```{r eval=FALSE}
+plan$validate_bids_light(strict = TRUE, verbose = TRUE)
+```
+
+## Render commands
+
+Render one command per subject:
+
+```{r eval=FALSE}
+cmds <- plan$commands(batch = TRUE, skip_completed = TRUE)
+cmds
+```
+
+If you want a reproducible R snippet that rebuilds the plan:
+
+```{r eval=FALSE}
+cat(plan$as_code(var = "plan", include_library = TRUE, package = "fmriprepper"))
+```
+
+## Manifest and Slurm array
+
+Write a manifest (one row per subject). By default it includes the rendered command.
+
+```{r eval=FALSE}
+plan$write_manifest("fmriprep-manifest.tsv", format = "tsv", include_completed = TRUE)
+```
+
+Write a Slurm array script that reads the manifest and executes the `command` column.
+
+```{r eval=FALSE}
+plan$write_slurm_array(
+  "fmriprep-array.sbatch",
+  manifest_path = "fmriprep-manifest.tsv",
+  job_name = "fmriprep",
+  cpus_per_task = 16,
+  mem = "32G",
+  time = "24:00:00",
+  log_dir = "logs",
+  skip_completed = TRUE
+)
+```
+
+Hardening behavior:
+
+- `write_slurm_array()` rejects newline characters in `job_name`, `log_dir`, and `partition`.
+- By default it refuses symlink manifests and manifests that are group/other-writable.
+  Set `allow_untrusted_manifest = TRUE` only if you explicitly trust the `manifest_path`.
+
+## Local execution
+
+To run commands directly from R:
+
+```{r eval=FALSE}
+plan$run(batch = TRUE, skip_completed = TRUE, parallel = 1)
+```
+
+To inspect what would run:
+
+```{r eval=FALSE}
+plan$run(batch = TRUE, skip_completed = TRUE, dry_run = TRUE)
+```
