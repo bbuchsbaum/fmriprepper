@@ -10,9 +10,8 @@
 #' including execution engine (native/Docker/Singularity), paths, arguments,
 #' bind mounts, and environment variables.
 #'
-#' @importFrom R6 R6Class
 #' @export
-FmriprepPlan <- R6Class(
+FmriprepPlan <- R6::R6Class(
   "FmriprepPlan",
   public = list(
     #' @field engine List containing engine configuration (type, image, runtime, binary, docker_wrapper)
@@ -718,108 +717,35 @@ engine :", self$engine$type, "\n")
                                  overwrite = FALSE,
                                  skip_completed = TRUE,
                                  allow_untrusted_manifest = FALSE) {
-      if (file.exists(path) && !overwrite) stop("File exists: ", path, " (set overwrite=TRUE)")
-
-      private$assert_no_newlines(job_name, what = "job_name")
-      private$assert_no_newlines(log_dir, what = "log_dir")
-      if (!is.null(partition)) private$assert_no_newlines(partition, what = "partition")
-
       manifest_path_in <- manifest_path
       if (!file.exists(manifest_path_in)) stop("Manifest does not exist: ", manifest_path_in)
       if (dir.exists(manifest_path_in)) stop("Manifest path is a directory: ", manifest_path_in)
       if (!isTRUE(allow_untrusted_manifest)) private$assert_secure_file(manifest_path_in, what = "manifest_path")
       manifest_path <- normalizePath(manifest_path_in, mustWork = FALSE)
 
-      part_line <- if (is.null(partition)) "" else paste0("#SBATCH --partition=", partition, "\n")
+      job_name <- private$validate_slurm_job_name(job_name, what = "job_name")
+      log_dir <- private$validate_slurm_log_dir(log_dir, what = "log_dir")
+      if (!is.null(partition)) partition <- private$validate_slurm_partition(partition, what = "partition")
+      mem <- private$validate_slurm_scalar(mem, what = "mem")
+      time <- private$validate_slurm_scalar(time, what = "time")
 
-      script <- c(
-        "#!/usr/bin/env bash",
-        paste0("#SBATCH --job-name=", job_name),
-        paste0("#SBATCH --cpus-per-task=", cpus_per_task),
-        paste0("#SBATCH --mem=", mem),
-        paste0("#SBATCH --time=", time),
-        part_line,
-        paste0("#SBATCH --output=", log_dir, "/", job_name, "_%A_%a.out"),
-        paste0("#SBATCH --error=", log_dir, "/", job_name, "_%A_%a.err"),
-        "#SBATCH --array=1-1",
-        "",
-        "set -euo pipefail",
-        "",
-        paste0("MANIFEST=", shQuote(normalizePath(manifest_path, mustWork = FALSE), type = "sh")),
-        paste0("LOGDIR=", shQuote(log_dir, type = "sh")),
-        "mkdir -p \"$LOGDIR\"",
-        "",
-        "header=$(head -n 1 \"$MANIFEST\")",
-        "IFS=$'\\t' read -r -a cols <<< \"$header\"",
-        "cmd_col=0",
-        "completed_col=0",
-        "for i in \"${!cols[@]}\"; do",
-        "  if [ \"${cols[$i]}\" = \"command\" ]; then cmd_col=$((i+1)); fi",
-        "  if [ \"${cols[$i]}\" = \"completed\" ]; then completed_col=$((i+1)); fi",
-        "done",
-        "if [ \"$cmd_col\" -eq 0 ]; then",
-        "  echo \"ERROR: manifest missing a 'command' column\" >&2",
-        "  exit 2",
-        "fi",
-        "",
-        "line=$((SLURM_ARRAY_TASK_ID + 1))",
-        "row=$(awk -v n=\"$line\" 'NR==n {print}' \"$MANIFEST\")",
-        "if [ -z \"$row\" ]; then",
-        "  echo \"ERROR: no row for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID (line $line)\" >&2",
-        "  exit 3",
-        "fi",
-        "",
-        "cmd=$(echo \"$row\" | awk -F'\\t' -v c=\"$cmd_col\" '{print $c}')",
-        "if [ -z \"$cmd\" ]; then",
-        "  echo \"ERROR: empty command for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID\" >&2",
-        "  exit 4",
-        "fi",
-        "case \"$cmd\" in",
-        "  *$'\\n'*|*$'\\r'*)",
-        "    echo \"ERROR: command contains newline characters\" >&2",
-        "    exit 5",
-        "    ;;",
-        "esac"
+      cpus_per_task <- as.integer(cpus_per_task)
+      if (is.na(cpus_per_task) || cpus_per_task < 1L) stop("cpus_per_task must be a positive integer.")
+
+      n_jobs <- private$slurm_manifest_n_jobs(manifest_path)
+      script <- private$slurm_script_lines(
+        manifest_path = manifest_path,
+        job_name = job_name,
+        cpus_per_task = cpus_per_task,
+        mem = mem,
+        time = time,
+        partition = partition,
+        log_dir = log_dir,
+        skip_completed = skip_completed
       )
+      script <- sub("#SBATCH --array=1-1", paste0("#SBATCH --array=1-", n_jobs), script, fixed = TRUE)
 
-      if (isTRUE(skip_completed)) {
-        script <- c(script,
-                    "",
-                    "if [ \"$completed_col\" -ne 0 ]; then",
-                    "  done_flag=$(echo \"$row\" | awk -F'\\t' -v c=\"$completed_col\" '{print $c}')",
-                    "  if [ \"$done_flag\" = \"TRUE\" ] || [ \"$done_flag\" = \"true\" ]; then",
-                    "    echo \"Completed=TRUE in manifest; skipping.\"",
-                    "    exit 0",
-                    "  fi",
-                    "fi"
-        )
-      }
-
-      script <- c(script,
-                  "",
-                  "echo \"RUNNING: $cmd\"",
-                  "bash -lc \"$cmd\"",
-                  ""
-      )
-
-      n_rows <- tryCatch(length(readLines(manifest_path, warn = FALSE)), error = function(e) NA_integer_)
-      if (!is.na(n_rows) && n_rows >= 2) {
-        n_jobs <- n_rows - 1
-        script <- sub("#SBATCH --array=1-1", paste0("#SBATCH --array=1-", n_jobs), script, fixed = TRUE)
-      }
-
-      out_dir <- dirname(path)
-      tmp <- tempfile(pattern = "fmriprepper-slurm-", tmpdir = out_dir, fileext = ".sbatch")
-      on.exit({
-        if (file.exists(tmp)) unlink(tmp)
-      }, add = TRUE)
-      writeLines(script, con = tmp)
-      ok <- file.rename(tmp, path)
-      if (!isTRUE(ok) && isTRUE(overwrite) && file.exists(path)) {
-        suppressWarnings(file.remove(path))
-        ok <- file.rename(tmp, path)
-      }
-      if (!isTRUE(ok)) stop("Failed to write Slurm script to: ", path)
+      private$atomic_write_lines(script, path = path, overwrite = overwrite, tmp_prefix = "fmriprepper-slurm-")
       invisible(path)
     },
 
@@ -1192,6 +1118,155 @@ engine :", self$engine$type, "\n")
       }
 
       invisible(TRUE)
+    },
+
+    atomic_write_lines = function(lines, path, overwrite = FALSE, tmp_prefix = "fmriprepper-") {
+      if (file.exists(path) && !isTRUE(overwrite)) stop("File exists: ", path, " (set overwrite=TRUE)")
+
+      out_dir <- dirname(path)
+      tmp <- tempfile(pattern = tmp_prefix, tmpdir = out_dir)
+      on.exit({
+        if (file.exists(tmp)) unlink(tmp)
+      }, add = TRUE)
+
+      writeLines(lines, con = tmp)
+
+      ok <- file.rename(tmp, path)
+      if (!isTRUE(ok) && isTRUE(overwrite) && file.exists(path)) {
+        suppressWarnings(file.remove(path))
+        ok <- file.rename(tmp, path)
+      }
+      if (!isTRUE(ok)) stop("Failed to write file to: ", path)
+      invisible(path)
+    },
+
+    validate_slurm_job_name = function(x, what = "job_name") {
+      private$assert_no_newlines(x, what = what)
+      x <- as.character(x)
+      if (!nzchar(x)) stop(what, " must be non-empty.")
+      if (grepl("\\s", x)) stop(what, " must not contain whitespace.")
+      if (!grepl("^[A-Za-z0-9][A-Za-z0-9_.-]*$", x)) {
+        stop(what, " contains invalid characters: ", x)
+      }
+      x
+    },
+
+    validate_slurm_partition = function(x, what = "partition") {
+      private$assert_no_newlines(x, what = what)
+      x <- as.character(x)
+      if (!nzchar(x)) stop(what, " must be non-empty when set.")
+      if (grepl("\\s", x)) stop(what, " must not contain whitespace.")
+      if (!grepl("^[A-Za-z0-9][A-Za-z0-9_.-]*$", x)) {
+        stop(what, " contains invalid characters: ", x)
+      }
+      x
+    },
+
+    validate_slurm_log_dir = function(x, what = "log_dir") {
+      private$assert_no_newlines(x, what = what)
+      x <- as.character(x)
+      if (!nzchar(x)) stop(what, " must be non-empty.")
+      if (grepl("\\s", x)) stop(what, " must not contain whitespace.")
+      x
+    },
+
+    validate_slurm_scalar = function(x, what) {
+      private$assert_no_newlines(x, what = what)
+      x <- as.character(x)
+      if (!nzchar(x)) stop(what, " must be non-empty.")
+      x
+    },
+
+    slurm_manifest_n_jobs = function(manifest_path) {
+      # Count non-empty rows after header (robust to trailing blank lines)
+      lines <- tryCatch(readLines(manifest_path, warn = FALSE), error = function(e) character(0))
+      if (length(lines) < 2L) stop("Manifest has no data rows: ", manifest_path)
+      data <- lines[-1]
+      data <- data[nzchar(trimws(data))]
+      if (length(data) < 1L) stop("Manifest has no data rows: ", manifest_path)
+      length(data)
+    },
+
+    slurm_script_lines = function(manifest_path,
+                                 job_name,
+                                 cpus_per_task,
+                                 mem,
+                                 time,
+                                 partition,
+                                 log_dir,
+                                 skip_completed) {
+      part_line <- if (is.null(partition)) "" else paste0("#SBATCH --partition=", partition, "\n")
+
+      script <- c(
+        "#!/usr/bin/env bash",
+        paste0("#SBATCH --job-name=", job_name),
+        paste0("#SBATCH --cpus-per-task=", cpus_per_task),
+        paste0("#SBATCH --mem=", mem),
+        paste0("#SBATCH --time=", time),
+        part_line,
+        paste0("#SBATCH --output=", log_dir, "/", job_name, "_%A_%a.out"),
+        paste0("#SBATCH --error=", log_dir, "/", job_name, "_%A_%a.err"),
+        "#SBATCH --array=1-1",
+        "",
+        "set -euo pipefail",
+        "",
+        paste0("MANIFEST=", shQuote(normalizePath(manifest_path, mustWork = FALSE), type = "sh")),
+        paste0("LOGDIR=", shQuote(log_dir, type = "sh")),
+        "mkdir -p \"$LOGDIR\"",
+        "",
+        "header=$(head -n 1 \"$MANIFEST\" | tr -d $'\\r')",
+        "IFS=$'\\t' read -r -a cols <<< \"$header\"",
+        "cmd_col=0",
+        "completed_col=0",
+        "for i in \"${!cols[@]}\"; do",
+        "  if [ \"${cols[$i]}\" = \"command\" ]; then cmd_col=$((i+1)); fi",
+        "  if [ \"${cols[$i]}\" = \"completed\" ]; then completed_col=$((i+1)); fi",
+        "done",
+        "if [ \"$cmd_col\" -eq 0 ]; then",
+        "  echo \"ERROR: manifest missing a 'command' column\" >&2",
+        "  echo \"       header columns: ${cols[*]}\" >&2",
+        "  exit 2",
+        "fi",
+        "",
+        "line=$((SLURM_ARRAY_TASK_ID + 1))",
+        "row=$(awk -v n=\"$line\" 'NR==n {print}' \"$MANIFEST\" | tr -d $'\\r')",
+        "if [ -z \"$row\" ]; then",
+        "  echo \"ERROR: no row for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID (line $line)\" >&2",
+        "  exit 3",
+        "fi",
+        "",
+        "cmd=$(echo \"$row\" | awk -F'\\t' -v c=\"$cmd_col\" '{print $c}')",
+        "if [ -z \"$cmd\" ]; then",
+        "  echo \"ERROR: empty command for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID\" >&2",
+        "  exit 4",
+        "fi",
+        "case \"$cmd\" in",
+        "  *$'\\n'*|*$'\\r'*)",
+        "    echo \"ERROR: command contains newline characters\" >&2",
+        "    exit 5",
+        "    ;;",
+        "esac"
+      )
+
+      if (isTRUE(skip_completed)) {
+        script <- c(script,
+                    "",
+                    "if [ \"$completed_col\" -ne 0 ]; then",
+                    "  done_flag=$(echo \"$row\" | awk -F'\\t' -v c=\"$completed_col\" '{print $c}')",
+                    "  if [ \"$done_flag\" = \"TRUE\" ] || [ \"$done_flag\" = \"true\" ]; then",
+                    "    echo \"Completed=TRUE in manifest; skipping.\"",
+                    "    exit 0",
+                    "  fi",
+                    "fi"
+        )
+      }
+
+      c(script,
+        "",
+        "echo \"RUNNING: $cmd\"",
+        "bash -lc \"$cmd\"",
+        ""
+      )
     },
 
     is_template = function(path) {

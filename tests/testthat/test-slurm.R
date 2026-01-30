@@ -205,6 +205,16 @@ test_that("write_slurm_array rejects unsafe job parameters", {
     plan$write_slurm_array(tmp_script, manifest_path = tmp_manifest, job_name = "bad\nname"),
     "newlines"
   )
+
+  expect_error(
+    plan$write_slurm_array(tmp_script, manifest_path = tmp_manifest, job_name = "bad name"),
+    "whitespace"
+  )
+
+  expect_error(
+    plan$write_slurm_array(tmp_script, manifest_path = tmp_manifest, cpus_per_task = 0),
+    "positive"
+  )
 })
 
 test_that("write_slurm_array refuses symlink manifest by default", {
@@ -239,4 +249,52 @@ test_that("write_slurm_array refuses symlink manifest by default", {
   expect_silent(
     plan$write_slurm_array(tmp_script, manifest_path = tmp_link, allow_untrusted_manifest = TRUE, overwrite = TRUE)
   )
+})
+
+test_that("write_slurm_array errors on manifest with header only", {
+  fmriprep_defaults_reset()
+
+  plan <- fmriprep()$
+    engine_native()$
+    bids("/data/bids")$
+    out("/out")$
+    work("/work")$
+    participant_labels("01")
+
+  tmp_manifest <- tempfile(fileext = ".tsv")
+  tmp_script <- tempfile(fileext = ".sh")
+  on.exit({
+    unlink(tmp_manifest)
+    unlink(tmp_script)
+  })
+
+  writeLines("subject\tcommand\tcompleted", tmp_manifest)
+  expect_error(plan$write_slurm_array(tmp_script, manifest_path = tmp_manifest), "no data rows")
+})
+
+test_that("write_slurm_array script normalizes CRLF when parsing manifest", {
+  fmriprep_defaults_reset()
+
+  plan <- fmriprep()$
+    engine_native()$
+    bids("/data/bids")$
+    out("/out")$
+    work("/work")$
+    participant_labels("01")
+
+  tmp_manifest <- tempfile(fileext = ".tsv")
+  tmp_script <- tempfile(fileext = ".sh")
+  on.exit({
+    unlink(tmp_manifest)
+    unlink(tmp_script)
+  })
+
+  plan$write_manifest(tmp_manifest, format = "tsv")
+  # Force CRLF line endings
+  lines <- readLines(tmp_manifest, warn = FALSE)
+  writeLines(paste0(lines, "\r"), tmp_manifest, sep = "\n")
+
+  plan$write_slurm_array(tmp_script, manifest_path = tmp_manifest)
+  script_text <- paste(readLines(tmp_script, warn = FALSE), collapse = "\n")
+  expect_true(grepl("tr -d \\$'\\\\r'", script_text))
 })

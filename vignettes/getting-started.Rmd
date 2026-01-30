@@ -11,9 +11,7 @@ vignette: >
 knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
 ```
 
-This vignette shows the core workflow:
-
-This vignette is a compact walkthrough of the standard `fmriprepper` workflow. It focuses on plan construction and batch execution mechanics, not on explaining fMRIPrep preprocessing options.
+This vignette is a compact walkthrough of the standard `fmriprepper` workflow. It focuses on plan construction and batch execution mechanics.
 
 Workflow overview:
 
@@ -40,7 +38,7 @@ Load the package:
 library(fmriprepper)
 ```
 
-Create a plan and set the required paths:
+Create a plan and set required paths:
 
 ```{r}
 plan <- fmriprep()$
@@ -53,7 +51,7 @@ Notes:
 
 - `work()` is required for robust resume behavior.
 - `{subject}` (or `{sub}`) is replaced per subject when rendering commands and manifest rows.
-- Subject labels must be alphanumeric (e.g., `"01"`, `"ABC"`). Labels like `"../etc"` are rejected.
+- Subject labels must be alphanumeric (e.g., `"01"`, `"ABC"`). Labels containing path separators or `..` segments are rejected.
 
 ## Choose an engine
 
@@ -98,7 +96,7 @@ All three must be positive integers.
 
 ## Validate before you run
 
-Runtime validation checks the configured paths and the selected engine.
+Runtime validation checks configured paths and the selected engine.
 
 ```{r eval=FALSE}
 plan$validate_runtime(strict = TRUE, verbose = TRUE)
@@ -123,7 +121,7 @@ cmds <- plan$commands(batch = TRUE, skip_completed = TRUE)
 cmds
 ```
 
-If you want a reproducible R snippet that rebuilds the plan:
+To produce a reproducible R snippet that rebuilds the plan:
 
 ```{r eval=FALSE}
 cat(plan$as_code(var = "plan", include_library = TRUE, package = "fmriprepper"))
@@ -154,9 +152,10 @@ plan$write_slurm_array(
 
 Hardening behavior:
 
-- `write_slurm_array()` rejects newline characters in `job_name`, `log_dir`, and `partition`.
+- `write_slurm_array()` rejects newline characters and whitespace in `job_name`, `log_dir`, and `partition`.
 - By default it refuses symlink manifests and manifests that are group/other-writable.
-  Set `allow_untrusted_manifest = TRUE` only if you explicitly trust the `manifest_path`.
+  Set `allow_untrusted_manifest = TRUE` only if you explicitly trust `manifest_path`.
+- The generated script normalizes CRLF line endings when parsing the manifest header and rows.
 
 ## Local execution
 
