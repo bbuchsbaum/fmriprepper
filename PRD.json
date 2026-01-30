@@ -1,0 +1,1230 @@
+{
+  "metadata": {
+    "title": "fmriprepper - R Package for fMRIPrep Workflow Management",
+    "version": "0.1.0",
+    "created": "2026-01-30",
+    "updated": "2026-01-30",
+    "status": "draft",
+    "authors": ["bbuchsbaum"],
+    "repository": "https://github.com/bbuchsbaum/fmriprepper"
+  },
+
+  "overview": {
+    "description": "An R package providing a fluent API to construct, batch, and execute fMRIPrep preprocessing commands across native, Docker, and Singularity/Apptainer execution environments, with lab-wide defaults, manifest generation, HPC scheduler integration, BIDS validation, and plan serialization.",
+    "problem_statement": "Running fMRIPrep at scale requires managing complex CLI arguments, container bindings, subject discovery, batch scheduling, and resume logic. This package encapsulates expert knowledge and provides a clean R interface with configurable defaults, HPC integration, validation, and reproducibility features.",
+    "goals": [
+      "Treat fMRIPrep as the canonical BIDS-App CLI",
+      "Build R 'plan' objects that discover subjects, render commands, and batch/resume safely",
+      "Support native, Docker, and Singularity/Apptainer execution engines",
+      "Encode expert defaults from fMRIPrep documentation",
+      "Enable safe resume via stable work directories",
+      "Provide lab-wide configurable defaults via options()",
+      "Generate manifests for reproducibility and scheduler integration",
+      "Support Slurm array job generation for HPC workflows",
+      "Provide per-subject work directories to prevent parallel job conflicts",
+      "Validate BIDS datasets with fast sanity checks",
+      "Enable plan serialization for reproducibility"
+    ],
+    "non_goals": [
+      "Implementing fMRIPrep functionality directly in R",
+      "Full HPC job scheduler management (PBS, SGE, LSF beyond command generation)",
+      "Full BIDS validation (defer to bids-validator for comprehensive checks)"
+    ]
+  },
+
+  "features": [
+    {
+      "id": "F001",
+      "name": "FmriprepPlan R6 Class",
+      "description": "Core R6 class implementing fluent API for building fMRIPrep execution plans",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F001-R01",
+          "description": "Class maintains state for engine configuration, paths, arguments, binds, and environment variables",
+          "acceptance_criteria": [
+            "Engine state stores type ('native', 'docker', 'singularity'), image path, binary name, runtime, and docker_wrapper",
+            "Paths state stores bids, out, and work directories",
+            "Args state stores all fMRIPrep CLI arguments as named list",
+            "Binds state stores Singularity bind mount specifications",
+            "Env state stores container environment variables"
+          ]
+        },
+        {
+          "id": "F001-R02",
+          "description": "All setter methods return invisible(self) for method chaining",
+          "acceptance_criteria": [
+            "Every fluent setter method returns invisible(self)",
+            "Methods can be chained using $ operator: plan$bids(x)$out(y)$work(z)",
+            "Chained calls accumulate state correctly"
+          ]
+        },
+        {
+          "id": "F001-R03",
+          "description": "Constructor initializes from global defaults",
+          "acceptance_criteria": [
+            "initialize() calls fmriprep_defaults() to get effective defaults",
+            "Engine state populated from defaults$engine with fallback values",
+            "Paths state populated from defaults$paths with fallback to NULL",
+            "Args state populated from defaults$args with fallback to list(notrack=TRUE)",
+            "Binds and env populated from defaults with fallback to empty",
+            "Paths from defaults are normalized via normalizePath(mustWork=FALSE)"
+          ]
+        },
+        {
+          "id": "F001-R04",
+          "description": "Print method for plan inspection with status summary",
+          "acceptance_criteria": [
+            "print() displays '<FmriprepPlan>' header",
+            "Shows engine type",
+            "Shows image path if set (for container engines)",
+            "Shows runtime if singularity engine",
+            "Shows binary if native engine",
+            "Shows bids, out, work paths or '<unset>' if NULL",
+            "Shows subject status summary: 'subjects: N total | M completed | K pending'",
+            "Calls subject_status() to compute summary",
+            "Returns invisible(self)"
+          ]
+        },
+        {
+          "id": "F001-R05",
+          "description": "Subject status computation",
+          "acceptance_criteria": [
+            "subject_status() method returns list with total, completed, pending counts",
+            "Also returns subjects vector and completed_vec logical vector",
+            "Uses explicit participant-label if set, otherwise discovers subjects",
+            "Handles missing bids directory gracefully (returns zeros)",
+            "Uses is_completed() to determine completion status for each subject"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F002",
+      "name": "Execution Engine Configuration",
+      "description": "Support for native, Docker, and Singularity/Apptainer execution modes",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F002-R01",
+          "description": "Native engine configuration",
+          "acceptance_criteria": [
+            "engine_native() sets type to 'native'",
+            "Accepts optional binary parameter defaulting to 'fmriprep'",
+            "Uses utils::modifyList to preserve other engine settings",
+            "Renders direct CLI commands without container wrapping"
+          ]
+        },
+        {
+          "id": "F002-R02",
+          "description": "Docker engine configuration",
+          "acceptance_criteria": [
+            "engine_docker() sets type to 'docker'",
+            "Accepts image parameter defaulting to 'nipreps/fmriprep:latest'",
+            "Accepts wrapper_binary parameter defaulting to 'fmriprep-docker'",
+            "Uses utils::modifyList to preserve other engine settings",
+            "Uses fmriprep-docker wrapper for command generation",
+            "Correctly passes -i/--image and -w/--work-dir to wrapper"
+          ]
+        },
+        {
+          "id": "F002-R03",
+          "description": "Singularity/Apptainer engine configuration",
+          "acceptance_criteria": [
+            "engine_singularity() sets type to 'singularity'",
+            "Requires image parameter (path to .sif file)",
+            "Accepts runtime parameter: 'apptainer' (default) or 'singularity'",
+            "Uses utils::modifyList to preserve other engine settings",
+            "Generates appropriate bind mounts for BIDS, output, and work directories",
+            "Includes --cleanenv flag for reproducibility",
+            "Maps host paths to container paths (/data, /out, /work)"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F003",
+      "name": "Path Configuration",
+      "description": "Methods for setting required BIDS-App paths with template support",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F003-R01",
+          "description": "BIDS input directory configuration",
+          "acceptance_criteria": [
+            "bids() method sets the BIDS dataset root path",
+            "Path is normalized via normalizePath(mustWork=FALSE)",
+            "Path is required for command generation (assert_ready fails without it)"
+          ]
+        },
+        {
+          "id": "F003-R02",
+          "description": "Output directory configuration",
+          "acceptance_criteria": [
+            "out() method sets the derivatives output path",
+            "Path is normalized via normalizePath(mustWork=FALSE)",
+            "Path is required for command generation"
+          ]
+        },
+        {
+          "id": "F003-R03",
+          "description": "Work directory configuration with per-subject template support",
+          "acceptance_criteria": [
+            "work() method sets the working directory path",
+            "Path is normalized via normalizePath(mustWork=FALSE)",
+            "Path is required for command generation (critical for resume)",
+            "Same work directory across runs enables fMRIPrep resume functionality",
+            "Supports {subject} and {sub} template tokens for per-subject work directories",
+            "Template tokens are replaced with actual subject label at render time",
+            "Per-subject work directories prevent parallel job conflicts on HPC"
+          ]
+        },
+        {
+          "id": "F003-R04",
+          "description": "Work directory template resolution",
+          "acceptance_criteria": [
+            "private$is_template(path) detects {subject} or {sub} tokens",
+            "private$resolve_work_dir(sub) replaces template tokens with subject label",
+            "Resolved path is normalized via normalizePath(mustWork=FALSE)",
+            "Template resolution used in render_for_subject() and manifest()"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F004",
+      "name": "fMRIPrep Argument Methods",
+      "description": "Fluent methods for common fMRIPrep CLI arguments",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F004-R01",
+          "description": "Participant/session filtering",
+          "acceptance_criteria": [
+            "participant_labels(x) sets --participant-label argument",
+            "session_labels(x) sets --session-label argument",
+            "task_id(x) sets --task-id argument",
+            "All accept character vectors and convert appropriately"
+          ]
+        },
+        {
+          "id": "F004-R02",
+          "description": "Resource allocation arguments",
+          "acceptance_criteria": [
+            "nprocs(x) sets --nprocs as integer",
+            "omp_nthreads(x) sets --omp-nthreads as integer",
+            "mem_mb(x) sets --mem as integer (memory in MB)"
+          ]
+        },
+        {
+          "id": "F004-R03",
+          "description": "Output configuration arguments",
+          "acceptance_criteria": [
+            "output_spaces(x) sets --output-spaces accepting character vector",
+            "output_layout(x) sets --output-layout with validation ('bids' or 'legacy')",
+            "Defaults follow BIDS-derivatives layout"
+          ]
+        },
+        {
+          "id": "F004-R04",
+          "description": "FreeSurfer configuration",
+          "acceptance_criteria": [
+            "fs_license(path) sets --fs-license-file with normalized path",
+            "fs_subjects_dir(path) sets --fs-subjects-dir with normalized path"
+          ]
+        },
+        {
+          "id": "F004-R05",
+          "description": "Validation and tracking options",
+          "acceptance_criteria": [
+            "skip_bids_validation(on=TRUE) sets --skip_bids_validation flag",
+            "skip_bids_validation defaults to FALSE (validation recommended)",
+            "notrack(on=TRUE) sets --notrack flag",
+            "notrack defaults to TRUE (privacy-friendly)"
+          ]
+        },
+        {
+          "id": "F004-R06",
+          "description": "Generic argument escape hatch",
+          "acceptance_criteria": [
+            "set(flag, value=TRUE) allows setting any fMRIPrep CLI flag",
+            "Strips leading '--' from flag name if present",
+            "Boolean TRUE adds flag without value",
+            "Other values add flag with value"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F005",
+      "name": "Subject Discovery",
+      "description": "Automatic discovery of subjects from BIDS directory structure",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F005-R01",
+          "description": "BIDS subject folder discovery",
+          "acceptance_criteria": [
+            "discover_subjects() scans bids() directory for sub-* folders",
+            "Returns subject labels without 'sub-' prefix",
+            "Only matches valid BIDS subject folder pattern (sub-[A-Za-z0-9]+)",
+            "Throws error if bids() not set"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F006",
+      "name": "Completion Detection",
+      "description": "Detect whether a subject has been successfully processed",
+      "priority": "P1",
+      "requirements": [
+        {
+          "id": "F006-R01",
+          "description": "Subject completion check",
+          "acceptance_criteria": [
+            "is_completed(sub) checks for existence of subject outputs",
+            "Checks for sub-<label>.html report file in output directory",
+            "Checks for sub-<label>.html in output/fmriprep/ subdirectory",
+            "Checks for sub-<label> derivatives folder",
+            "Returns TRUE if any of these exist",
+            "Returns FALSE if out() not set"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F007",
+      "name": "Command Generation",
+      "description": "Render executable shell commands for fMRIPrep",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F007-R01",
+          "description": "Single command generation",
+          "acceptance_criteria": [
+            "command() returns single shell command string",
+            "Throws error if multiple subjects selected",
+            "Properly quotes all path arguments for shell safety"
+          ]
+        },
+        {
+          "id": "F007-R02",
+          "description": "Batch command generation",
+          "acceptance_criteria": [
+            "commands(batch=TRUE) returns character vector of commands, one per subject",
+            "Auto-discovers subjects if participant_labels not set",
+            "commands(batch=FALSE) requires exactly one participant",
+            "skip_completed=TRUE filters out already-processed subjects",
+            "Uses vapply for type-safe character vector output"
+          ]
+        },
+        {
+          "id": "F007-R03",
+          "description": "Native command rendering",
+          "acceptance_criteria": [
+            "Renders: <binary> <bids> <out> participant -w <work> [args...]",
+            "Binary comes from engine$binary with fallback to 'fmriprep'",
+            "All paths properly shell-quoted using shQuote(type='sh')",
+            "Boolean flags rendered without values",
+            "Vector arguments rendered with repeated values after flag",
+            "Work directory resolved from template if applicable"
+          ]
+        },
+        {
+          "id": "F007-R04",
+          "description": "Docker command rendering",
+          "acceptance_criteria": [
+            "Uses fmriprep-docker wrapper syntax",
+            "Wrapper binary comes from engine$docker_wrapper with fallback",
+            "Renders: <wrapper> -i <image> -w <work> <bids> <out> participant [args...]",
+            "Removes -w from inner fmriprep args to avoid duplication",
+            "All paths properly shell-quoted",
+            "Work directory resolved from template if applicable"
+          ]
+        },
+        {
+          "id": "F007-R05",
+          "description": "Singularity command rendering",
+          "acceptance_criteria": [
+            "Renders: [ENV_VARS] <runtime> run --cleanenv -B <binds...> <image> <container_args>",
+            "Runtime comes from engine$runtime with fallback to 'apptainer'",
+            "Binds host bids->'/data:ro', out->'/out', work->'/work'",
+            "Work directory bind uses resolved per-subject path",
+            "Includes additional custom binds from bind() calls",
+            "Replaces host paths with container paths in arguments",
+            "Prepends environment variables as shell VAR=value prefix",
+            "Env values are shell-quoted"
+          ]
+        },
+        {
+          "id": "F007-R06",
+          "description": "Readiness validation",
+          "acceptance_criteria": [
+            "assert_ready() validates all required state before rendering",
+            "Throws descriptive error if bids() not set",
+            "Throws descriptive error if out() not set",
+            "Throws descriptive error 'work() not set (critical for resume)' if work not set",
+            "Throws error if container engine selected but image not set"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F008",
+      "name": "Command Execution",
+      "description": "Execute generated commands with optional parallelization",
+      "priority": "P1",
+      "requirements": [
+        {
+          "id": "F008-R01",
+          "description": "Sequential execution",
+          "acceptance_criteria": [
+            "run(parallel=1) executes commands sequentially",
+            "Uses processx::run for execution with echo=TRUE",
+            "Stops on first error (error_on_status=TRUE)",
+            "Executes via bash -lc for proper shell environment",
+            "Returns invisible list of executed commands"
+          ]
+        },
+        {
+          "id": "F008-R02",
+          "description": "Parallel execution",
+          "acceptance_criteria": [
+            "run(parallel=N) executes up to N commands concurrently",
+            "Uses parallel::mclapply for multicore execution",
+            "Requires parallel package when parallel > 1",
+            "Suitable for local runs; HPC users should use scheduler"
+          ]
+        },
+        {
+          "id": "F008-R03",
+          "description": "Dry run mode",
+          "acceptance_criteria": [
+            "run(dry_run=TRUE) returns commands without execution",
+            "Useful for inspection and debugging"
+          ]
+        },
+        {
+          "id": "F008-R04",
+          "description": "Batch and skip options",
+          "acceptance_criteria": [
+            "run(batch=TRUE) processes all discovered subjects",
+            "run(skip_completed=TRUE) skips already-processed subjects",
+            "Both options default to TRUE"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F009",
+      "name": "TemplateFlow Offline Support",
+      "description": "Support for offline TemplateFlow cache in containerized environments",
+      "priority": "P1",
+      "requirements": [
+        {
+          "id": "F009-R01",
+          "description": "TemplateFlow home configuration",
+          "acceptance_criteria": [
+            "templateflow_home(host_path, container_path) configures offline cache",
+            "Adds bind mount for host cache to container path",
+            "Sets SINGULARITYENV_TEMPLATEFLOW_HOME environment variable",
+            "Sets APPTAINERENV_TEMPLATEFLOW_HOME environment variable for compatibility",
+            "Container path defaults to '/home/fmriprep/.cache/templateflow'",
+            "Host path is normalized"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F010",
+      "name": "Custom Bind Mounts and Environment",
+      "description": "Support for additional Singularity bind mounts and environment variables",
+      "priority": "P2",
+      "requirements": [
+        {
+          "id": "F010-R01",
+          "description": "Additional bind mounts",
+          "acceptance_criteria": [
+            "bind(spec) adds bind mount specification string",
+            "Multiple calls accumulate unique binds (deduplicated)",
+            "Binds included in Singularity command rendering"
+          ]
+        },
+        {
+          "id": "F010-R02",
+          "description": "Container environment variable management",
+          "acceptance_criteria": [
+            "env_set(name, value) sets environment variable for container",
+            "name must be non-empty (throws error otherwise)",
+            "value is coerced to character",
+            "env_unset(name) removes environment variable",
+            "Environment variables included in command rendering"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F011",
+      "name": "Package Entry Point",
+      "description": "Clean exported function to create plan objects",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F011-R01",
+          "description": "Factory function",
+          "acceptance_criteria": [
+            "fmriprep() function exported from package namespace",
+            "Returns new FmriprepPlan instance",
+            "No required arguments",
+            "Plan initialized with effective defaults from fmriprep_defaults()"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F012",
+      "name": "Global Defaults System",
+      "description": "Lab-wide configurable defaults using R options() mechanism",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F012-R01",
+          "description": "Package defaults structure",
+          "acceptance_criteria": [
+            "Package defines .fmriprep_pkg_defaults as internal baseline",
+            "Defaults organized as nested list with keys: engine, paths, args, binds, env",
+            "engine defaults: type='singularity', runtime='apptainer', image=NULL, binary='fmriprep', docker_wrapper='fmriprep-docker'",
+            "paths defaults: bids=NULL, out='derivatives/fmriprep', work='work/fmriprep'",
+            "args defaults: notrack=TRUE, output-layout='bids'",
+            "binds defaults to empty character vector",
+            "env defaults to empty list"
+          ]
+        },
+        {
+          "id": "F012-R02",
+          "description": "Deep merge utility",
+          "acceptance_criteria": [
+            ".fmriprep_deep_merge(x, y) recursively merges two lists",
+            "Values in y override values in x",
+            "Nested lists are merged recursively",
+            "Non-list values in y replace x completely",
+            "NULL x returns y, NULL y returns x"
+          ]
+        },
+        {
+          "id": "F012-R03",
+          "description": "Get effective defaults",
+          "acceptance_criteria": [
+            "fmriprep_defaults() exported function returns effective defaults",
+            "Reads user overrides from getOption('fmriprep.defaults', list())",
+            "Deep-merges user overrides onto package defaults",
+            "Returns nested list with all default categories"
+          ]
+        },
+        {
+          "id": "F012-R04",
+          "description": "Set global defaults",
+          "acceptance_criteria": [
+            "fmriprep_defaults_set(..., .list=NULL) exported function",
+            "Accepts named arguments to merge into defaults",
+            "Accepts optional .list parameter for programmatic setting",
+            ".list must be a list (throws error otherwise)",
+            "... arguments merged first, then .list merged on top",
+            "Updates options('fmriprep.defaults') with deep-merged result",
+            "Returns updated defaults invisibly"
+          ]
+        },
+        {
+          "id": "F012-R05",
+          "description": "Reset defaults",
+          "acceptance_criteria": [
+            "fmriprep_defaults_reset() exported function",
+            "Sets options(fmriprep.defaults = NULL)",
+            "Returns invisible(TRUE)",
+            "Subsequent fmriprep_defaults() calls return package defaults only"
+          ]
+        },
+        {
+          "id": "F012-R06",
+          "description": "Temporary defaults override",
+          "acceptance_criteria": [
+            "with_fmriprep_defaults(..., .list=NULL, expr) exported function",
+            "Saves current fmriprep.defaults option",
+            "Applies temporary overrides via fmriprep_defaults_set()",
+            "Evaluates expr in parent frame",
+            "Restores original defaults on exit (including on error)",
+            "Uses on.exit() for cleanup guarantee"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F013",
+      "name": "Manifest Generation",
+      "description": "Generate data frames and files documenting batch execution plans",
+      "priority": "P0",
+      "requirements": [
+        {
+          "id": "F013-R01",
+          "description": "Manifest data frame generation",
+          "acceptance_criteria": [
+            "manifest(batch, include_completed, include_commands) method returns data.frame",
+            "Columns: subject, completed, engine, image, bids_dir, output_dir, work_dir, command",
+            "subject column contains subject labels (without 'sub-' prefix)",
+            "completed column is logical indicating is_completed() result",
+            "engine column repeats engine$type for all rows",
+            "image column repeats engine$image or NA_character_ if NULL",
+            "bids_dir, output_dir columns repeat respective paths",
+            "work_dir column contains resolved per-subject work directory (template expanded)",
+            "command column contains rendered command or NA_character_ if include_commands=FALSE",
+            "batch=TRUE auto-discovers subjects",
+            "include_completed=FALSE filters to only incomplete subjects",
+            "include_commands=TRUE (default) renders commands for each subject",
+            "assert_ready() called before manifest generation",
+            "stringsAsFactors=FALSE in data.frame construction"
+          ]
+        },
+        {
+          "id": "F013-R02",
+          "description": "Manifest file export",
+          "acceptance_criteria": [
+            "write_manifest(path, format, batch, include_completed, include_commands, overwrite) method",
+            "format parameter accepts 'tsv' (default), 'csv', or 'json'",
+            "TSV: uses utils::write.table with sep='\\t', row.names=FALSE, quote=FALSE",
+            "CSV: uses utils::write.csv with row.names=FALSE, quote=TRUE",
+            "JSON: uses jsonlite::write_json with dataframe='rows', auto_unbox=TRUE, pretty=TRUE",
+            "Throws error if file exists and overwrite=FALSE",
+            "Throws error for JSON if jsonlite not installed",
+            "Returns path invisibly",
+            "Passes batch, include_completed, include_commands to manifest()"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F014",
+      "name": "Slurm Array Job Generation",
+      "description": "Generate Slurm sbatch scripts for HPC array job submission",
+      "priority": "P1",
+      "requirements": [
+        {
+          "id": "F014-R01",
+          "description": "Slurm array script generation",
+          "acceptance_criteria": [
+            "write_slurm_array(path, manifest_path, job_name, cpus_per_task, mem, time, partition, log_dir, overwrite, skip_completed) method",
+            "Generates valid bash script with SBATCH directives",
+            "job_name defaults to 'fmriprep'",
+            "cpus_per_task defaults to 16",
+            "mem defaults to '32G'",
+            "time defaults to '24:00:00'",
+            "partition is optional (omitted from script if NULL)",
+            "log_dir defaults to 'logs'",
+            "Script includes: #!/usr/bin/env bash header",
+            "Script includes SBATCH directives for job-name, cpus-per-task, mem, time, output, error",
+            "Output/error patterns: <log_dir>/<job_name>_%A_%a.out/.err",
+            "Script sets: set -euo pipefail for safety",
+            "Script reads manifest file and parses header to find column indices",
+            "Script finds 'command' and 'completed' columns by name",
+            "Script errors if 'command' column not found",
+            "Script uses SLURM_ARRAY_TASK_ID to select row (task_id + 1 for header offset)",
+            "skip_completed=TRUE adds logic to check completed column and exit 0 if TRUE/true",
+            "Script executes command via: bash -lc \"$cmd\"",
+            "Array range auto-detected from manifest line count if readable",
+            "Throws error if file exists and overwrite=FALSE",
+            "Returns path invisibly"
+          ]
+        },
+        {
+          "id": "F014-R02",
+          "description": "Slurm script robustness",
+          "acceptance_criteria": [
+            "Script uses awk for portable column extraction",
+            "Script handles TSV format (tab-separated)",
+            "Script validates row exists for given array task ID",
+            "Script uses proper quoting for paths",
+            "Manifest path normalized in script"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F015",
+      "name": "BIDS Light Validation",
+      "description": "Fast sanity checks for BIDS dataset validity before processing",
+      "priority": "P1",
+      "requirements": [
+        {
+          "id": "F015-R01",
+          "description": "BIDS light validation method",
+          "acceptance_criteria": [
+            "validate_bids_light(strict=TRUE, verbose=TRUE) method performs fast BIDS checks",
+            "Throws error if bids() not set",
+            "Throws error if bids directory does not exist",
+            "strict=TRUE throws errors on validation failures; FALSE emits warnings and continues",
+            "verbose=TRUE prints summary of validation results"
+          ]
+        },
+        {
+          "id": "F015-R02",
+          "description": "Dataset description validation",
+          "acceptance_criteria": [
+            "Checks for dataset_description.json at BIDS root",
+            "If jsonlite available, parses JSON and validates required fields",
+            "Required fields: Name, BIDSVersion (per BIDS spec)",
+            "Reports missing or invalid dataset_description.json"
+          ]
+        },
+        {
+          "id": "F015-R03",
+          "description": "Subject validation",
+          "acceptance_criteria": [
+            "Uses explicit participant-label if set, otherwise discovers subjects",
+            "Checks that subject directories exist at BIDS root",
+            "Reports if no subjects found",
+            "Reports missing subject directories for explicit labels"
+          ]
+        },
+        {
+          "id": "F015-R04",
+          "description": "Required file validation",
+          "acceptance_criteria": [
+            "For each subject, checks for T1w files in anat/ subdirectory",
+            "Pattern: *_T1w.nii or *_T1w.nii.gz",
+            "Reports subjects missing T1w",
+            "Unless --anat-only set, checks for BOLD files in func/ subdirectory",
+            "BOLD pattern: *_bold.nii or *_bold.nii.gz",
+            "Reports subjects missing BOLD (if not anat-only)",
+            "Excludes files in derivatives/ and sourcedata/ from checks"
+          ]
+        },
+        {
+          "id": "F015-R05",
+          "description": "Validation result",
+          "acceptance_criteria": [
+            "Returns data.frame invisibly with columns: subject, n_t1w, n_bold, has_t1w, has_bold",
+            "n_bold and has_bold are NA if anat-only mode",
+            "Verbose mode prints: bids_dir, subject count, anat-only status, T1w total, BOLD total"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F016",
+      "name": "Plan Serialization",
+      "description": "Serialize plan state for reproducibility and restoration",
+      "priority": "P1",
+      "requirements": [
+        {
+          "id": "F016-R01",
+          "description": "List serialization",
+          "acceptance_criteria": [
+            "as_list() method returns plan state as nested list",
+            "Includes spec_version field (integer 1) for future compatibility",
+            "Includes engine, paths, args, binds, env fields",
+            "Suitable for JSON serialization or storage"
+          ]
+        },
+        {
+          "id": "F016-R02",
+          "description": "Call serialization",
+          "acceptance_criteria": [
+            "as_call() method returns R expression that recreates the plan",
+            "Expression starts with p <- fmriprep()",
+            "Includes engine configuration call based on engine type",
+            "Includes path setter calls for bids, out, work",
+            "Maps well-known args to dedicated methods where available",
+            "Uses set() calls for remaining args",
+            "Includes bind() calls for custom binds",
+            "Includes env_set() calls for environment variables",
+            "Final expression is p (returns reconstructed plan)",
+            "Wrapped in { } block for proper evaluation"
+          ]
+        },
+        {
+          "id": "F016-R03",
+          "description": "Serialization round-trip",
+          "acceptance_criteria": [
+            "eval(plan$as_call()) produces functionally equivalent plan",
+            "as_list() output can be used to reconstruct plan state"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "F017",
+      "name": "Presets",
+      "description": "Pre-configured settings for common use cases",
+      "priority": "P2",
+      "requirements": [
+        {
+          "id": "F017-R01",
+          "description": "HPC preset",
+          "acceptance_criteria": [
+            "preset_hpc() method configures plan for HPC environments",
+            "Sets notrack=TRUE (privacy default)",
+            "work_per_subject=TRUE (default): adds {subject} template to work path if not already templated",
+            "resource_monitor=TRUE (default): sets --resource-monitor flag",
+            "infer_slurm_cpus=TRUE (default): reads SLURM_CPUS_PER_TASK env var and sets nprocs if not already set",
+            "bind_templateflow_from_env=TRUE (default): if TEMPLATEFLOW_HOME env var set and dir exists, binds it to /templateflow",
+            "fs_license_from_env=TRUE (default): if FS_LICENSE env var set and file exists, sets fs_license",
+            "Sets both SINGULARITYENV_* and APPTAINERENV_* for TemplateFlow",
+            "Returns invisible(self) for chaining"
+          ]
+        },
+        {
+          "id": "F017-R02",
+          "description": "Reports-only preset",
+          "acceptance_criteria": [
+            "preset_reports_only() method configures plan for report regeneration",
+            "Sets --reports-only flag via set()",
+            "skip_bids_validation=TRUE (default): sets --skip_bids_validation",
+            "Returns invisible(self) for chaining"
+          ]
+        }
+      ]
+    }
+  ],
+
+  "expert_defaults": {
+    "description": "Encoded expert knowledge from fMRIPrep documentation",
+    "items": [
+      {
+        "id": "ED01",
+        "setting": "notrack",
+        "default": true,
+        "rationale": "Privacy and reproducibility; tracking is on by default in fMRIPrep but can be disabled with --notrack"
+      },
+      {
+        "id": "ED02",
+        "setting": "work_directory_stability",
+        "behavior": "Required and emphasized in API",
+        "rationale": "Stable work directory is critical for resume; fMRIPrep can resume from previous partial executions if work dir unchanged"
+      },
+      {
+        "id": "ED03",
+        "setting": "skip_bids_validation",
+        "default": false,
+        "rationale": "BIDS validation recommended; expose skip option but don't default to skipping"
+      },
+      {
+        "id": "ED04",
+        "setting": "output_layout",
+        "default": "bids",
+        "rationale": "BIDS-derivatives layout is the modern default; legacy layout available for backwards compatibility"
+      },
+      {
+        "id": "ED05",
+        "setting": "singularity_cleanenv",
+        "default": true,
+        "rationale": "Always use --cleanenv for reproducibility in containerized runs"
+      },
+      {
+        "id": "ED06",
+        "setting": "per_subject_commands",
+        "behavior": "One command per participant by default",
+        "rationale": "fMRIPrep docs recommend one subject per container instance; aligns with batching/resume patterns"
+      },
+      {
+        "id": "ED07",
+        "setting": "sensible_path_defaults",
+        "defaults": {
+          "out": "derivatives/fmriprep",
+          "work": "work/fmriprep"
+        },
+        "rationale": "Project-relative defaults that labs can override; encourages consistent directory structure"
+      },
+      {
+        "id": "ED08",
+        "setting": "per_subject_work_dir",
+        "behavior": "Support {subject} template in work path",
+        "rationale": "Parallel jobs on HPC can stomp on each other's work directory; per-subject work dirs prevent conflicts"
+      }
+    ]
+  },
+
+  "api_examples": {
+    "singularity_hpc": {
+      "description": "Recommended HPC workflow using Singularity/Apptainer",
+      "code": "plan <- fmriprep()$\n  engine_singularity(image = \"/images/fmriprep_25.2.4.sif\")$\n  bids(\"/data/my_bids\")$\n  out(\"/scratch/derivatives/fmriprep\")$\n  work(\"/scratch/work/fmriprep\")$\n  fs_license(\"~/.licenses/freesurfer/license.txt\")$\n  output_spaces(c(\"MNI152NLin2009cAsym:res-2\", \"T1w\"))$\n  nprocs(16)$omp_nthreads(8)$mem_mb(32000)$\n  notrack(TRUE)\n\ncmds <- plan$commands(batch = TRUE, skip_completed = TRUE)"
+    },
+    "docker_local": {
+      "description": "Local Docker workflow",
+      "code": "plan <- fmriprep()$\n  engine_docker(image = \"nipreps/fmriprep:25.2.4\")$\n  bids(\"/data/my_bids\")$\n  out(\"/out\")$\n  work(\"/work\")$\n  participant_labels(c(\"01\",\"02\"))$\n  notrack(TRUE)\n\nplan$commands(TRUE)"
+    },
+    "native_local": {
+      "description": "Native uncontainerized workflow",
+      "code": "plan <- fmriprep()$\n  engine_native(binary = \"fmriprep\")$\n  bids(\"bids_root\")$\n  out(\"derivatives/fmriprep\")$\n  work(\"work/fmriprep\")$\n  skip_bids_validation(TRUE)\n\nplan$commands(batch = TRUE)"
+    },
+    "lab_defaults_setup": {
+      "description": "Setting up lab-wide defaults in .Rprofile",
+      "code": "options(fmriprep.defaults = list(\n  engine = list(\n    type = \"singularity\",\n    runtime = \"apptainer\",\n    image = \"/images/fmriprep_25.2.4.sif\"\n  ),\n  paths = list(\n    out = \"derivatives/fmriprep\",\n    work = \"work/fmriprep\"\n  ),\n  args = list(\n    notrack = TRUE,\n    nprocs = 16,\n    `omp-nthreads` = 8,\n    mem = 32000,\n    `output-layout` = \"bids\"\n  ),\n  binds = c(\"~/.cache/templateflow:/templateflow\"),\n  env = list(SINGULARITYENV_TEMPLATEFLOW_HOME = \"/templateflow\")\n))"
+    },
+    "minimal_with_defaults": {
+      "description": "Minimal script when lab defaults are configured",
+      "code": "plan <- fmriprep()$\n  bids(\"/data/bids\")$\n  output_spaces(c(\"T1w\", \"MNI152NLin2009cAsym:res-2\"))\n\nplan$write_manifest(\"fmriprep-manifest.tsv\", format = \"tsv\")\nplan$write_slurm_array(\"fmriprep-array.sbatch\", manifest_path = \"fmriprep-manifest.tsv\")"
+    },
+    "manifest_inspection": {
+      "description": "Inspecting manifest before submission",
+      "code": "plan <- fmriprep()$bids(\"/data/bids\")\n\n# View manifest as data frame\ndf <- plan$manifest(include_completed = TRUE)\nhead(df)\n\n# Write manifest and Slurm script\nplan$write_manifest(\"fmriprep-manifest.tsv\", format = \"tsv\", include_completed = TRUE)\nplan$write_slurm_array(\n  \"fmriprep-array.sbatch\",\n  manifest_path = \"fmriprep-manifest.tsv\",\n  skip_completed = TRUE\n)"
+    },
+    "temporary_override": {
+      "description": "Temporarily override defaults for testing",
+      "code": "with_fmriprep_defaults(\n  args = list(nprocs = 4, mem = 8000),\n  expr = {\n    plan <- fmriprep()$bids(\"/data/test_bids\")\n    plan$run(dry_run = TRUE)\n  }\n)"
+    },
+    "per_subject_workdir": {
+      "description": "Per-subject work directories for parallel HPC jobs",
+      "code": "plan <- fmriprep()$\n  bids(\"/data/bids\")$\n  out(\"/scratch/derivatives/fmriprep\")$\n  work(\"/scratch/work/fmriprep/sub-{subject}\")$  # per-subject work dir\n  engine_singularity(image = \"/images/fmriprep.sif\")\n\n# Each subject gets isolated work directory\nplan$manifest()  # work_dir column shows resolved paths"
+    },
+    "preset_hpc": {
+      "description": "Using HPC preset for automatic configuration",
+      "code": "plan <- fmriprep()$\n  preset_hpc()$  # auto-configures per-subject work, infers nprocs from SLURM, binds templateflow\n  bids(\"/data/bids\")$\n  out(\"/scratch/derivatives/fmriprep\")"
+    },
+    "validate_bids": {
+      "description": "Validating BIDS dataset before processing",
+      "code": "plan <- fmriprep()$\n  bids(\"/data/bids\")$\n  out(\"/out\")$\n  work(\"/work\")\n\n# Run light validation\ndf <- plan$validate_bids_light(strict = TRUE, verbose = TRUE)\n\n# View per-subject file counts\nprint(df)"
+    },
+    "serialization": {
+      "description": "Serializing and restoring plans",
+      "code": "# Create and configure plan\nplan <- fmriprep()$\n  bids(\"/data/bids\")$\n  out(\"/out\")$\n  work(\"/work\")$\n  nprocs(16)\n\n# Serialize to list (for JSON storage)\nspec <- plan$as_list()\njsonlite::write_json(spec, \"plan.json\")\n\n# Serialize to R code\nexpr <- plan$as_call()\nprint(expr)\n\n# Restore from code\nplan2 <- eval(expr)"
+    }
+  },
+
+  "dependencies": {
+    "imports": ["R6"],
+    "suggests": ["processx", "parallel", "jsonlite"],
+    "system": {
+      "optional": [
+        "fmriprep (native binary)",
+        "fmriprep-docker (Docker wrapper)",
+        "apptainer or singularity (container runtime)",
+        "Docker engine"
+      ]
+    }
+  },
+
+  "file_structure": {
+    "description": "Recommended package file organization",
+    "files": [
+      {
+        "path": "R/fmriprep.R",
+        "description": "Package entry point; exports fmriprep() factory function"
+      },
+      {
+        "path": "R/fmriprep-plan.R",
+        "description": "FmriprepPlan R6 class with all methods: rendering, manifest, slurm, validation, serialization, presets"
+      },
+      {
+        "path": "R/defaults.R",
+        "description": "Defaults system: fmriprep_defaults(), fmriprep_defaults_set(), fmriprep_defaults_reset(), with_fmriprep_defaults()"
+      },
+      {
+        "path": "R/utils.R",
+        "description": "Utility functions including %||% null-coalescing operator"
+      },
+      {
+        "path": "DESCRIPTION",
+        "description": "Package metadata with R6 import, processx/parallel/jsonlite suggests"
+      },
+      {
+        "path": "NAMESPACE",
+        "description": "Exports: fmriprep, fmriprep_defaults, fmriprep_defaults_set, fmriprep_defaults_reset, with_fmriprep_defaults"
+      }
+    ]
+  },
+
+  "testing_requirements": {
+    "unit_tests": [
+      {
+        "id": "T001",
+        "description": "Fluent API chaining works correctly",
+        "coverage": ["F001-R02"]
+      },
+      {
+        "id": "T002",
+        "description": "Native command rendering produces valid shell commands",
+        "coverage": ["F007-R03"]
+      },
+      {
+        "id": "T003",
+        "description": "Docker command rendering uses wrapper syntax correctly",
+        "coverage": ["F007-R04"]
+      },
+      {
+        "id": "T004",
+        "description": "Singularity command rendering includes all binds and env vars",
+        "coverage": ["F007-R05"]
+      },
+      {
+        "id": "T005",
+        "description": "Subject discovery finds valid BIDS subject folders",
+        "coverage": ["F005-R01"]
+      },
+      {
+        "id": "T006",
+        "description": "Completion detection identifies processed subjects",
+        "coverage": ["F006-R01"]
+      },
+      {
+        "id": "T007",
+        "description": "Assertion failures produce descriptive errors",
+        "coverage": ["F007-R06"]
+      },
+      {
+        "id": "T008",
+        "description": "All fMRIPrep argument methods set correct CLI flags",
+        "coverage": ["F004-R01", "F004-R02", "F004-R03", "F004-R04", "F004-R05"]
+      },
+      {
+        "id": "T009",
+        "description": "Skip_completed filters batch commands correctly",
+        "coverage": ["F007-R02"]
+      },
+      {
+        "id": "T010",
+        "description": "TemplateFlow configuration adds bind and both env vars",
+        "coverage": ["F009-R01"]
+      },
+      {
+        "id": "T011",
+        "description": "Deep merge correctly handles nested lists",
+        "coverage": ["F012-R02"]
+      },
+      {
+        "id": "T012",
+        "description": "fmriprep_defaults() returns package defaults when no user options set",
+        "coverage": ["F012-R03"]
+      },
+      {
+        "id": "T013",
+        "description": "fmriprep_defaults_set() merges user settings correctly",
+        "coverage": ["F012-R04"]
+      },
+      {
+        "id": "T014",
+        "description": "fmriprep_defaults_reset() clears user options",
+        "coverage": ["F012-R05"]
+      },
+      {
+        "id": "T015",
+        "description": "with_fmriprep_defaults() restores options after expression",
+        "coverage": ["F012-R06"]
+      },
+      {
+        "id": "T016",
+        "description": "Plan initializes from defaults correctly",
+        "coverage": ["F001-R03"]
+      },
+      {
+        "id": "T017",
+        "description": "Manifest returns correct data frame structure with per-subject work_dir",
+        "coverage": ["F013-R01"]
+      },
+      {
+        "id": "T018",
+        "description": "write_manifest creates valid TSV file",
+        "coverage": ["F013-R02"]
+      },
+      {
+        "id": "T019",
+        "description": "write_manifest creates valid CSV file",
+        "coverage": ["F013-R02"]
+      },
+      {
+        "id": "T020",
+        "description": "write_manifest creates valid JSON file",
+        "coverage": ["F013-R02"]
+      },
+      {
+        "id": "T021",
+        "description": "write_slurm_array generates valid sbatch script",
+        "coverage": ["F014-R01"]
+      },
+      {
+        "id": "T022",
+        "description": "Slurm script correctly parses manifest columns",
+        "coverage": ["F014-R02"]
+      },
+      {
+        "id": "T023",
+        "description": "Slurm script skip_completed logic works correctly",
+        "coverage": ["F014-R01"]
+      },
+      {
+        "id": "T024",
+        "description": "print() method displays plan state with subject status",
+        "coverage": ["F001-R04", "F001-R05"]
+      },
+      {
+        "id": "T025",
+        "description": "Work directory template detection works correctly",
+        "coverage": ["F003-R04"]
+      },
+      {
+        "id": "T026",
+        "description": "Work directory template resolution substitutes subject label",
+        "coverage": ["F003-R03", "F003-R04"]
+      },
+      {
+        "id": "T027",
+        "description": "validate_bids_light checks dataset_description.json",
+        "coverage": ["F015-R01", "F015-R02"]
+      },
+      {
+        "id": "T028",
+        "description": "validate_bids_light checks for T1w files",
+        "coverage": ["F015-R04"]
+      },
+      {
+        "id": "T029",
+        "description": "validate_bids_light checks for BOLD files when not anat-only",
+        "coverage": ["F015-R04"]
+      },
+      {
+        "id": "T030",
+        "description": "validate_bids_light skips BOLD check in anat-only mode",
+        "coverage": ["F015-R04"]
+      },
+      {
+        "id": "T031",
+        "description": "validate_bids_light excludes derivatives and sourcedata",
+        "coverage": ["F015-R04"]
+      },
+      {
+        "id": "T032",
+        "description": "as_list() returns complete plan state",
+        "coverage": ["F016-R01"]
+      },
+      {
+        "id": "T033",
+        "description": "as_call() produces valid R expression",
+        "coverage": ["F016-R02"]
+      },
+      {
+        "id": "T034",
+        "description": "eval(as_call()) recreates equivalent plan",
+        "coverage": ["F016-R03"]
+      },
+      {
+        "id": "T035",
+        "description": "preset_hpc() configures per-subject work directory",
+        "coverage": ["F017-R01"]
+      },
+      {
+        "id": "T036",
+        "description": "preset_hpc() infers nprocs from SLURM_CPUS_PER_TASK",
+        "coverage": ["F017-R01"]
+      },
+      {
+        "id": "T037",
+        "description": "preset_hpc() binds TemplateFlow from environment",
+        "coverage": ["F017-R01"]
+      },
+      {
+        "id": "T038",
+        "description": "preset_reports_only() sets --reports-only flag",
+        "coverage": ["F017-R02"]
+      },
+      {
+        "id": "T039",
+        "description": "env_set() and env_unset() manage environment variables",
+        "coverage": ["F010-R02"]
+      },
+      {
+        "id": "T040",
+        "description": "subject_status() computes correct counts",
+        "coverage": ["F001-R05"]
+      }
+    ],
+    "integration_tests": [
+      {
+        "id": "IT001",
+        "description": "End-to-end command generation matches fMRIPrep CLI expectations",
+        "notes": "Compare generated commands against known-good fMRIPrep invocations"
+      },
+      {
+        "id": "IT002",
+        "description": "Generated Singularity commands execute successfully (dry run)",
+        "notes": "Validate syntax without actual fMRIPrep execution"
+      },
+      {
+        "id": "IT003",
+        "description": "Full workflow: defaults -> plan -> manifest -> slurm script",
+        "notes": "Verify complete HPC workflow produces valid, executable artifacts"
+      },
+      {
+        "id": "IT004",
+        "description": "Manifest round-trip: write and read back produces same data",
+        "notes": "Verify TSV/CSV/JSON serialization preserves all information"
+      },
+      {
+        "id": "IT005",
+        "description": "Plan serialization round-trip: as_call() -> eval -> as_list() matches original",
+        "notes": "Verify plan can be serialized and restored accurately"
+      },
+      {
+        "id": "IT006",
+        "description": "validate_bids_light works on valid BIDS dataset",
+        "notes": "Test against minimal valid BIDS structure"
+      },
+      {
+        "id": "IT007",
+        "description": "Per-subject work directories generate correct commands",
+        "notes": "Verify {subject} template produces unique work dirs per subject"
+      }
+    ]
+  },
+
+  "future_enhancements": {
+    "description": "Potential features for future versions (not in scope for v0.1.0)",
+    "items": [
+      {
+        "id": "FE01",
+        "name": "Code generation helper",
+        "description": "as_code() method that deparses as_call() into a ready-to-paste R snippet"
+      },
+      {
+        "id": "FE02",
+        "name": "Runtime validation",
+        "description": "validate_runtime() to check that apptainer/singularity/docker binaries exist on PATH and image path exists"
+      },
+      {
+        "id": "FE03",
+        "name": "TemplateFlow prefetch helper",
+        "description": "Print/execute TemplateFlow client prefetch commands for offline clusters"
+      },
+      {
+        "id": "FE04",
+        "name": "PBS/SGE scheduler support",
+        "description": "write_pbs_array() and write_sge_array() for non-Slurm HPC environments"
+      },
+      {
+        "id": "FE05",
+        "name": "Progress tracking",
+        "description": "Track and report batch processing progress across subjects in real-time"
+      },
+      {
+        "id": "FE06",
+        "name": "Log aggregation",
+        "description": "Collect and summarize fMRIPrep logs across batch runs"
+      },
+      {
+        "id": "FE07",
+        "name": "Additional presets",
+        "description": "preset_anat_only(), preset_fast() for common specialized configurations"
+      },
+      {
+        "id": "FE08",
+        "name": "Plan diff",
+        "description": "Method to compare two plans and show differences"
+      }
+    ]
+  },
+
+  "references": {
+    "fmriprep_docs": "https://fmriprep.org/en/stable/usage.html",
+    "fmriprep_outputs": "https://fmriprep.org/en/stable/outputs.html",
+    "templateflow_issue": "https://github.com/nipreps/fmriprep/issues/2480",
+    "bids_spec": "https://bids-specification.readthedocs.io/"
+  }
+}

@@ -1,0 +1,1274 @@
+# R/fmriprep-plan.R
+# FmriprepPlan R6 class implementation
+
+#' FmriprepPlan R6 Class
+#'
+#' An R6 class providing a fluent API for building fMRIPrep execution plans.
+#'
+#' @description
+#' FmriprepPlan encapsulates all configuration needed to run fMRIPrep,
+#' including execution engine (native/Docker/Singularity), paths, arguments,
+#' bind mounts, and environment variables.
+#'
+#' @export
+FmriprepPlan <- R6::R6Class(
+  "FmriprepPlan",
+  public = list(
+    #' @field engine List containing engine configuration (type, image, runtime, binary, docker_wrapper)
+    engine = NULL,
+    #' @field paths List containing paths (bids, out, work)
+    paths = NULL,
+    #' @field args Named list of fMRIPrep CLI arguments
+    args = NULL,
+    #' @field binds Character vector of Singularity bind mount specifications
+    binds = NULL,
+    #' @field env Named list of environment variables for containers
+    env = NULL,
+
+    #' @description
+    #' Create a new FmriprepPlan object
+    #' @return A new FmriprepPlan instance
+    initialize = function() {
+      d <- fmriprep_defaults()
+
+      self$engine <- d$engine %||% list(type = "singularity", runtime = "apptainer", image = NULL, binary = "fmriprep")
+      self$paths <- d$paths %||% list(bids = NULL, out = NULL, work = NULL)
+      self$args <- d$args %||% list(notrack = TRUE)
+      self$binds <- d$binds %||% character()
+      self$env <- d$env %||% list()
+
+      # Normalize defaults if present
+      if (!is.null(self$paths$bids)) self$paths$bids <- normalizePath(self$paths$bids, mustWork = FALSE)
+      if (!is.null(self$paths$out)) self$paths$out <- normalizePath(self$paths$out, mustWork = FALSE)
+      if (!is.null(self$paths$work)) self$paths$work <- normalizePath(self$paths$work, mustWork = FALSE)
+
+      invisible(self)
+    },
+
+    #' @description
+    #' Print the plan with status summary
+    #' @param ... Ignored
+    print = function(...) {
+      cat("<FmriprepPlan>\n")
+      cat("
+engine :", self$engine$type, "\n")
+      if (!is.null(self$engine$image)) cat("  image  :", self$engine$image, "\n")
+      if (!is.null(self$engine$runtime) && self$engine$type == "singularity") cat("  runtime:", self$engine$runtime, "\n")
+      if (!is.null(self$engine$binary) && self$engine$type == "native") cat("  binary :", self$engine$binary, "\n")
+
+      cat("  bids   :", self$paths$bids %||% "<unset>", "\n")
+      cat("  out    :", self$paths$out %||% "<unset>", "\n")
+      cat("  work   :", self$paths$work %||% "<unset>", "\n")
+
+      st <- self$subject_status()
+      if (!is.null(st) && st$total > 0) {
+        cat(sprintf("  subjects: %d total | %d completed | %d pending\n",
+                    st$total, st$completed, st$pending))
+      }
+
+      invisible(self)
+    },
+
+    #' @description
+    #' Get subject status summary
+    #' @return List with total, completed, pending counts and subject vectors
+    subject_status = function() {
+      subs <- self$args[["participant-label"]]
+      if (is.null(subs)) {
+        if (!is.null(self$paths$bids) && dir.exists(self$paths$bids)) {
+          subs <- tryCatch(self$discover_subjects(), error = function(e) character(0))
+        } else {
+          subs <- character(0)
+        }
+      }
+
+      if (length(subs) == 0) return(list(total = 0L, completed = 0L, pending = 0L, subjects = character(0)))
+
+      completed_vec <- if (!is.null(self$paths$out)) {
+        vapply(subs, self$is_completed, logical(1))
+      } else {
+        rep(FALSE, length(subs))
+      }
+
+      total <- length(subs)
+      completed <- sum(completed_vec)
+      pending <- total - completed
+
+      list(
+        total = total,
+        completed = completed,
+        pending = pending,
+        subjects = subs,
+        completed_vec = completed_vec
+      )
+    },
+
+    # ---- Fluent path setters ----
+
+    #' @description
+    #' Set BIDS input directory
+    #' @param path Path to BIDS dataset root
+    #' @return self (invisibly)
+    bids = function(path) {
+      self$paths$bids <- normalizePath(path, mustWork = FALSE)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set output directory
+    #' @param path Path for fMRIPrep derivatives output
+    #' @return self (invisibly)
+    out = function(path) {
+      self$paths$out <- normalizePath(path, mustWork = FALSE)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set work directory (supports \{subject\} template)
+    #' @param path Path for fMRIPrep working directory
+    #' @return self (invisibly)
+    work = function(path) {
+      self$paths$work <- normalizePath(path, mustWork = FALSE)
+      invisible(self)
+    },
+
+    # ---- Engine configuration ----
+
+    #' @description
+    #' Configure native (uncontainerized) execution
+    #' @param binary Path to fmriprep binary
+    #' @return self (invisibly)
+    engine_native = function(binary = "fmriprep") {
+      self$engine <- utils::modifyList(self$engine, list(type = "native", binary = binary))
+      invisible(self)
+    },
+
+    #' @description
+    #' Configure Docker execution
+    #' @param image Docker image name
+    #' @param wrapper_binary Path to fmriprep-docker wrapper
+    #' @return self (invisibly)
+    engine_docker = function(image = "nipreps/fmriprep:latest", wrapper_binary = "fmriprep-docker") {
+      self$engine <- utils::modifyList(self$engine, list(type = "docker", image = image, docker_wrapper = wrapper_binary))
+      invisible(self)
+    },
+
+    #' @description
+    #' Configure Singularity/Apptainer execution
+    #' @param image Path to .sif image file
+    #' @param runtime Runtime to use ('apptainer' or 'singularity')
+    #' @return self (invisibly)
+    engine_singularity = function(image, runtime = c("apptainer", "singularity")) {
+      runtime <- match.arg(runtime)
+      self$engine <- utils::modifyList(self$engine, list(type = "singularity", image = image, runtime = runtime))
+      invisible(self)
+    },
+
+    # ---- fMRIPrep argument setters ----
+
+    #' @description
+    #' Set participant labels to process
+    #' @param x Character vector of participant labels (without 'sub-' prefix)
+    #' @return self (invisibly)
+    participant_labels = function(x) {
+      x <- as.character(x)
+      x <- sub("^sub-", "", x)
+      x <- unname(vapply(x, private$validate_subject_label, character(1), context = "participant_labels()"))
+      self$args[["participant-label"]] <- x
+      invisible(self)
+    },
+
+    #' @description
+    #' Set session labels to process
+    #' @param x Character vector of session labels
+    #' @return self (invisibly)
+    session_labels = function(x) {
+      self$args[["session-label"]] <- as.character(x)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set task ID filter
+    #' @param x Task ID string
+    #' @return self (invisibly)
+    task_id = function(x) {
+      self$args[["task-id"]] <- as.character(x)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set number of processors
+    #' @param x Number of processors
+    #' @return self (invisibly)
+    nprocs = function(x) {
+      x <- as.integer(x)
+      if (is.na(x) || x < 1L) stop("nprocs(): must be a positive integer.")
+      self$args$nprocs <- x
+      invisible(self)
+    },
+
+    #' @description
+    #' Set number of OpenMP threads
+    #' @param x Number of threads
+    #' @return self (invisibly)
+    omp_nthreads = function(x) {
+      x <- as.integer(x)
+      if (is.na(x) || x < 1L) stop("omp_nthreads(): must be a positive integer.")
+      self$args[["omp-nthreads"]] <- x
+      invisible(self)
+    },
+
+    #' @description
+    #' Set memory limit in MB
+    #' @param x Memory in MB
+    #' @return self (invisibly)
+    mem_mb = function(x) {
+      x <- as.integer(x)
+      if (is.na(x) || x < 1L) stop("mem_mb(): must be a positive integer.")
+      self$args$mem <- x
+      invisible(self)
+    },
+
+    #' @description
+    #' Set output spaces
+    #' @param x Character vector of output space specifications
+    #' @return self (invisibly)
+    output_spaces = function(x) {
+      self$args[["output-spaces"]] <- as.character(x)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set output layout
+    #' @param x Layout type ('bids' or 'legacy')
+    #' @return self (invisibly)
+    output_layout = function(x = c("bids", "legacy")) {
+      self$args[["output-layout"]] <- match.arg(x)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set FreeSurfer license file path
+    #' @param path Path to license file
+    #' @return self (invisibly)
+    fs_license = function(path) {
+      self$args[["fs-license-file"]] <- normalizePath(path, mustWork = FALSE)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set FreeSurfer subjects directory
+    #' @param path Path to subjects directory
+    #' @return self (invisibly)
+    fs_subjects_dir = function(path) {
+      self$args[["fs-subjects-dir"]] <- normalizePath(path, mustWork = FALSE)
+      invisible(self)
+    },
+
+    #' @description
+    #' Enable/disable BIDS validation skipping
+    #' @param on Logical, TRUE to skip validation
+    #' @return self (invisibly)
+    skip_bids_validation = function(on = TRUE) {
+      self$args[["skip_bids_validation"]] <- isTRUE(on)
+      invisible(self)
+    },
+
+    #' @description
+    #' Enable/disable telemetry tracking
+
+    #' @param on Logical, TRUE to disable tracking
+    #' @return self (invisibly)
+    notrack = function(on = TRUE) {
+      self$args$notrack <- isTRUE(on)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set any fMRIPrep CLI flag
+    #' @param flag Flag name (with or without '--' prefix)
+    #' @param value Flag value (TRUE for boolean flags)
+    #' @return self (invisibly)
+    set = function(flag, value = TRUE) {
+      flag <- sub("^--", "", flag)
+      self$args[[flag]] <- value
+      invisible(self)
+    },
+
+    # ---- Container configuration ----
+
+    #' @description
+    #' Add a bind mount specification
+    #' @param spec Bind specification string (e.g., "/host/path:/container/path")
+    #' @return self (invisibly)
+    bind = function(spec) {
+      self$binds <- unique(c(self$binds, spec))
+      invisible(self)
+    },
+
+    #' @description
+    #' Set a container environment variable
+    #' @param name Variable name
+    #' @param value Variable value
+    #' @return self (invisibly)
+    env_set = function(name, value) {
+      if (!nzchar(name)) stop("env_set(): name must be non-empty")
+      name <- private$validate_env_name(name)
+      self$env[[name]] <- as.character(value)
+      invisible(self)
+    },
+
+    #' @description
+    #' Remove a container environment variable
+    #' @param name Variable name
+    #' @return self (invisibly)
+    env_unset = function(name) {
+      name <- private$validate_env_name(name)
+      self$env[[name]] <- NULL
+      invisible(self)
+    },
+
+    #' @description
+    #' Configure TemplateFlow offline cache
+    #' @param host_path Path to TemplateFlow cache on host
+    #' @param container_path Path inside container
+    #' @return self (invisibly)
+    templateflow_home = function(host_path, container_path = "/home/fmriprep/.cache/templateflow") {
+      host_path <- normalizePath(host_path, mustWork = FALSE)
+      self$bind(paste0(host_path, ":", container_path))
+      self$env$SINGULARITYENV_TEMPLATEFLOW_HOME <- container_path
+      self$env$APPTAINERENV_TEMPLATEFLOW_HOME <- container_path
+      invisible(self)
+    },
+
+    # ---- Presets ----
+
+    #' @description
+    #' Apply HPC preset configuration
+    #' @param work_per_subject Add \{subject\} template to work path
+    #' @param resource_monitor Enable --resource-monitor flag
+    #' @param infer_slurm_cpus Infer nprocs from SLURM_CPUS_PER_TASK
+    #' @param bind_templateflow_from_env Bind TEMPLATEFLOW_HOME if set in environment
+    #' @param fs_license_from_env Set fs_license from FS_LICENSE env var
+    #' @return self (invisibly)
+    preset_hpc = function(work_per_subject = TRUE,
+                          resource_monitor = TRUE,
+                          infer_slurm_cpus = TRUE,
+                          bind_templateflow_from_env = TRUE,
+                          fs_license_from_env = TRUE) {
+
+      self$notrack(TRUE)
+
+      if (isTRUE(work_per_subject)) {
+        if (is.null(self$paths$work)) {
+          self$work("work/fmriprep/sub-{subject}")
+        } else if (!private$is_template(self$paths$work)) {
+          self$work(file.path(self$paths$work, "sub-{subject}"))
+        }
+      }
+
+      if (isTRUE(resource_monitor)) self$set("resource-monitor", TRUE)
+
+      if (isTRUE(infer_slurm_cpus) && is.null(self$args$nprocs)) {
+        slurm_cpus <- Sys.getenv("SLURM_CPUS_PER_TASK", "")
+        if (nzchar(slurm_cpus)) {
+          n <- suppressWarnings(as.integer(slurm_cpus))
+          if (!is.na(n) && n > 0) self$nprocs(n)
+        }
+      }
+
+      if (isTRUE(bind_templateflow_from_env) && identical(self$engine$type, "singularity")) {
+        host_tf <- Sys.getenv("TEMPLATEFLOW_HOME", "")
+        if (nzchar(host_tf) && dir.exists(host_tf)) {
+          host_tf <- normalizePath(host_tf, mustWork = FALSE)
+          self$bind(paste0(host_tf, ":/templateflow"))
+          self$env$SINGULARITYENV_TEMPLATEFLOW_HOME <- "/templateflow"
+          self$env$APPTAINERENV_TEMPLATEFLOW_HOME <- "/templateflow"
+        }
+      }
+
+      if (isTRUE(fs_license_from_env) && is.null(self$args[["fs-license-file"]])) {
+        fs <- Sys.getenv("FS_LICENSE", "")
+        if (nzchar(fs) && file.exists(fs)) self$fs_license(fs)
+      }
+
+      invisible(self)
+    },
+
+    #' @description
+    #' Apply reports-only preset
+    #' @param skip_bids_validation Skip BIDS validation
+    #' @return self (invisibly)
+    preset_reports_only = function(skip_bids_validation = TRUE) {
+      self$set("reports-only", TRUE)
+      if (isTRUE(skip_bids_validation)) self$skip_bids_validation(TRUE)
+      invisible(self)
+    },
+
+    # ---- BIDS validation ----
+
+    #' @description
+    #' Perform light BIDS validation
+    #' @param strict Throw errors on failures (vs warnings)
+    #' @param verbose Print summary
+    #' @return data.frame with per-subject validation results (invisibly)
+    validate_bids_light = function(strict = TRUE, verbose = TRUE) {
+      bd <- self$paths$bids
+      if (is.null(bd)) stop("validate_bids_light(): bids() is not set.")
+      if (!dir.exists(bd)) stop("validate_bids_light(): bids_dir does not exist: ", bd)
+
+      fail <- function(msg) {
+        if (isTRUE(strict)) stop(msg, call. = FALSE)
+        warning(msg, call. = FALSE)
+        FALSE
+      }
+
+      ok <- TRUE
+
+      # Check dataset_description.json
+      dd <- file.path(bd, "dataset_description.json")
+      if (!file.exists(dd)) {
+        ok <- fail(paste0("BIDS sanity check failed: missing dataset_description.json at ", dd))
+      } else if (requireNamespace("jsonlite", quietly = TRUE)) {
+        parsed <- tryCatch(jsonlite::fromJSON(dd), error = function(e) NULL)
+        if (is.null(parsed)) {
+          ok <- fail("BIDS sanity check: dataset_description.json exists but could not be parsed as JSON.")
+        } else {
+          missing_fields <- setdiff(c("Name", "BIDSVersion"), names(parsed))
+          if (length(missing_fields) > 0) {
+            ok <- fail(paste0(
+              "BIDS sanity check: dataset_description.json missing field(s): ",
+              paste(missing_fields, collapse = ", ")
+            ))
+          }
+        }
+      }
+
+      # Get subjects
+      subs <- self$args[["participant-label"]]
+      if (is.null(subs)) subs <- self$discover_subjects()
+      if (length(subs) == 0) ok <- fail("BIDS sanity check failed: no subjects found (expected sub-*/ at BIDS root).")
+
+      # Check subject directories exist
+      missing_subdirs <- subs[!dir.exists(file.path(bd, paste0("sub-", subs)))]
+      if (length(missing_subdirs) > 0) {
+        ok <- fail(paste0("BIDS sanity check failed: these participant labels do not exist at BIDS root: ",
+                          paste(missing_subdirs, collapse = ", ")))
+      }
+
+      sep <- "[/\\\\]"
+      is_excluded <- function(p) {
+        grepl(paste0("(^|", sep, ")(derivatives|sourcedata)(", sep, "|$)"), p)
+      }
+
+      anat_only <- isTRUE(self$args[["anat-only"]]) || isTRUE(self$args[["anat_only"]])
+
+      n_t1w <- integer(length(subs))
+      n_bold <- integer(length(subs))
+
+      for (i in seq_along(subs)) {
+        s <- subs[[i]]
+        subdir <- file.path(bd, paste0("sub-", s))
+
+        files_t1 <- list.files(subdir, recursive = TRUE, full.names = TRUE, pattern = "_T1w\\.nii(\\.gz)?$")
+        files_t1 <- files_t1[!is_excluded(files_t1)]
+        files_t1 <- files_t1[grepl(paste0(sep, "anat", sep), files_t1)]
+        n_t1w[[i]] <- length(files_t1)
+
+        if (!anat_only) {
+          files_bold <- list.files(subdir, recursive = TRUE, full.names = TRUE, pattern = "_bold\\.nii(\\.gz)?$")
+          files_bold <- files_bold[!is_excluded(files_bold)]
+          files_bold <- files_bold[grepl(paste0(sep, "func", sep), files_bold)]
+          n_bold[[i]] <- length(files_bold)
+        } else {
+          n_bold[[i]] <- NA_integer_
+        }
+      }
+
+      missing_t1 <- subs[n_t1w == 0]
+      if (length(missing_t1) > 0) {
+        ok <- fail(paste0("BIDS sanity check failed: missing T1w for subject(s): ",
+                          paste(missing_t1, collapse = ", ")))
+      }
+
+      if (!anat_only) {
+        missing_bold <- subs[n_bold == 0]
+        if (length(missing_bold) > 0) {
+          ok <- fail(paste0("BIDS sanity check failed: missing BOLD (func/*_bold) for subject(s): ",
+                            paste(missing_bold, collapse = ", ")))
+        }
+      }
+
+      df <- data.frame(
+        subject = subs,
+        n_t1w = n_t1w,
+        n_bold = n_bold,
+        has_t1w = n_t1w > 0,
+        has_bold = if (anat_only) NA else (n_bold > 0),
+        stringsAsFactors = FALSE
+      )
+
+      if (isTRUE(verbose)) {
+        cat("BIDS light validation summary:\n")
+        cat("  bids_dir:", bd, "\n")
+        cat("  subjects:", length(subs), "\n")
+        cat("  anat-only:", anat_only, "\n")
+        cat("  T1w total:", sum(n_t1w), "\n")
+        if (!anat_only) cat("  BOLD total:", sum(n_bold), "\n")
+      }
+
+      invisible(df)
+    },
+
+    # ---- Discovery and completion ----
+
+    #' @description
+    #' Discover subjects from BIDS directory
+    #' @return Character vector of subject labels (without 'sub-' prefix)
+    discover_subjects = function() {
+      bd <- self$paths$bids
+      if (is.null(bd)) stop("bids() must be set before discovering subjects.")
+      subs <- list.dirs(bd, full.names = FALSE, recursive = FALSE)
+      subs <- subs[grepl("^sub-[A-Za-z0-9]+$", subs)]
+      sub("^sub-", "", subs)
+    },
+
+    #' @description
+    #' Check if a subject has been processed
+    #' @param sub Subject label (without 'sub-' prefix)
+    #' @return Logical
+    is_completed = function(sub) {
+      out <- self$paths$out
+      if (is.null(out)) return(FALSE)
+
+      report1 <- file.path(out, sprintf("sub-%s.html", sub))
+      report2 <- file.path(out, "fmriprep", sprintf("sub-%s.html", sub))
+      deriv <- file.path(out, sprintf("sub-%s", sub))
+
+      file.exists(report1) || file.exists(report2) || dir.exists(deriv)
+    },
+
+    # ---- Command generation ----
+
+    #' @description
+    #' Generate a single command (requires exactly one subject)
+    #' @return Command string
+    command = function() {
+      cmds <- self$commands(batch = FALSE)
+      if (length(cmds) != 1) stop("command() requires exactly one command. Use commands(batch=TRUE).")
+      cmds[[1]]
+    },
+
+    #' @description
+    #' Generate commands for subjects
+    #' @param batch Auto-discover subjects if TRUE
+    #' @param skip_completed Skip already-processed subjects
+    #' @return Character vector of commands
+    commands = function(batch = TRUE, skip_completed = FALSE) {
+      subs <- self$args[["participant-label"]]
+      if (is.null(subs) && batch) subs <- self$discover_subjects()
+      if (is.null(subs)) subs <- character(0)
+
+      if (!batch && length(subs) != 1) {
+        stop("Set exactly one participant_labels() or use batch=TRUE.")
+      }
+
+      if (skip_completed) subs <- subs[!vapply(subs, self$is_completed, logical(1))]
+
+      vapply(subs, self$render_for_subject, character(1))
+    },
+
+    #' @description
+    #' Render command for a specific subject
+    #' @param sub Subject label
+    #' @return Command string
+    render_for_subject = function(sub) {
+      self$assert_ready()
+
+      sub <- private$validate_subject_label(sub, context = "render_for_subject()")
+      work_dir <- private$resolve_work_dir(sub)
+      f_args <- private$render_fmriprep_args(sub, work_dir)
+
+      switch(
+        self$engine$type,
+        native = private$render_native(f_args),
+        docker = private$render_docker(f_args, work_dir),
+        singularity = private$render_singularity(f_args, work_dir),
+        stop("Unknown engine type: ", self$engine$type)
+      )
+    },
+
+    # ---- Manifest generation ----
+
+    #' @description
+    #' Generate manifest data frame
+    #' @param batch Auto-discover subjects
+    #' @param include_completed Include completed subjects
+    #' @param include_commands Include rendered commands
+    #' @return data.frame with batch information
+    manifest = function(batch = TRUE, include_completed = TRUE, include_commands = TRUE) {
+      self$assert_ready()
+
+      subs <- self$args[["participant-label"]]
+      if (is.null(subs) && batch) subs <- self$discover_subjects()
+      if (is.null(subs)) subs <- character(0)
+
+      completed <- vapply(subs, self$is_completed, logical(1))
+      if (!include_completed) {
+        keep <- !completed
+        subs <- subs[keep]
+        completed <- completed[keep]
+      }
+
+      work_dirs <- vapply(subs, private$resolve_work_dir, character(1))
+
+      cmds <- if (include_commands) {
+        vapply(subs, self$render_for_subject, character(1))
+      } else {
+        rep(NA_character_, length(subs))
+      }
+
+      data.frame(
+        subject = subs,
+        completed = completed,
+        engine = rep(self$engine$type, length(subs)),
+        image = rep(self$engine$image %||% NA_character_, length(subs)),
+        bids_dir = rep(self$paths$bids, length(subs)),
+        output_dir = rep(self$paths$out, length(subs)),
+        work_dir = work_dirs,
+        command = cmds,
+        stringsAsFactors = FALSE
+      )
+    },
+
+    #' @description
+    #' Write manifest to file
+    #' @param path Output file path
+    #' @param format Output format ('tsv', 'csv', or 'json')
+    #' @param batch Auto-discover subjects
+    #' @param include_completed Include completed subjects
+    #' @param include_commands Include rendered commands
+    #' @param overwrite Overwrite existing file
+    #' @return path (invisibly)
+    write_manifest = function(path,
+                              format = c("tsv", "csv", "json"),
+                              batch = TRUE,
+                              include_completed = TRUE,
+                              include_commands = TRUE,
+                              overwrite = FALSE) {
+      format <- match.arg(format)
+      if (file.exists(path) && !overwrite) stop("File exists: ", path, " (set overwrite=TRUE)")
+
+      df <- self$manifest(
+        batch = batch,
+        include_completed = include_completed,
+        include_commands = include_commands
+      )
+
+      out_dir <- dirname(path)
+      tmp <- tempfile(pattern = "fmriprepper-manifest-", tmpdir = out_dir, fileext = paste0(".", format))
+      on.exit({
+        if (file.exists(tmp)) unlink(tmp)
+      }, add = TRUE)
+
+      if (format == "tsv") {
+        utils::write.table(df, file = tmp, sep = "\t", row.names = FALSE, quote = FALSE)
+      } else if (format == "csv") {
+        utils::write.csv(df, file = tmp, row.names = FALSE, quote = TRUE)
+      } else {
+        if (!requireNamespace("jsonlite", quietly = TRUE)) {
+          stop("To write JSON, please install jsonlite, or use format='tsv'/'csv'.")
+        }
+        jsonlite::write_json(df, path = tmp, dataframe = "rows", auto_unbox = TRUE, pretty = TRUE)
+      }
+
+      ok <- file.rename(tmp, path)
+      if (!isTRUE(ok) && isTRUE(overwrite) && file.exists(path)) {
+        suppressWarnings(file.remove(path))
+        ok <- file.rename(tmp, path)
+      }
+      if (!isTRUE(ok)) stop("Failed to write manifest to: ", path)
+
+      invisible(path)
+    },
+
+    #' @description
+    #' Write Slurm array job script
+    #' @param path Output script path
+    #' @param manifest_path Path to manifest file
+    #' @param job_name Slurm job name
+    #' @param cpus_per_task CPUs per task
+    #' @param mem Memory specification
+    #' @param time Time limit
+    #' @param partition Slurm partition (optional)
+    #' @param log_dir Log directory
+    #' @param overwrite Overwrite existing file
+    #' @param skip_completed Skip completed subjects in script
+    #' @param allow_untrusted_manifest If TRUE, allow symlink and group/other-writable manifests (unsafe)
+    #' @return path (invisibly)
+    write_slurm_array = function(path,
+                                 manifest_path,
+                                 job_name = "fmriprep",
+                                 cpus_per_task = 16,
+                                 mem = "32G",
+                                 time = "24:00:00",
+                                 partition = NULL,
+                                 log_dir = "logs",
+                                 overwrite = FALSE,
+                                 skip_completed = TRUE,
+                                 allow_untrusted_manifest = FALSE) {
+      if (file.exists(path) && !overwrite) stop("File exists: ", path, " (set overwrite=TRUE)")
+
+      private$assert_no_newlines(job_name, what = "job_name")
+      private$assert_no_newlines(log_dir, what = "log_dir")
+      if (!is.null(partition)) private$assert_no_newlines(partition, what = "partition")
+
+      manifest_path_in <- manifest_path
+      if (!file.exists(manifest_path_in)) stop("Manifest does not exist: ", manifest_path_in)
+      if (dir.exists(manifest_path_in)) stop("Manifest path is a directory: ", manifest_path_in)
+      if (!isTRUE(allow_untrusted_manifest)) private$assert_secure_file(manifest_path_in, what = "manifest_path")
+      manifest_path <- normalizePath(manifest_path_in, mustWork = FALSE)
+
+      part_line <- if (is.null(partition)) "" else paste0("#SBATCH --partition=", partition, "\n")
+
+      script <- c(
+        "#!/usr/bin/env bash",
+        paste0("#SBATCH --job-name=", job_name),
+        paste0("#SBATCH --cpus-per-task=", cpus_per_task),
+        paste0("#SBATCH --mem=", mem),
+        paste0("#SBATCH --time=", time),
+        part_line,
+        paste0("#SBATCH --output=", log_dir, "/", job_name, "_%A_%a.out"),
+        paste0("#SBATCH --error=", log_dir, "/", job_name, "_%A_%a.err"),
+        "#SBATCH --array=1-1",
+        "",
+        "set -euo pipefail",
+        "",
+        paste0("MANIFEST=", shQuote(normalizePath(manifest_path, mustWork = FALSE), type = "sh")),
+        paste0("LOGDIR=", shQuote(log_dir, type = "sh")),
+        "mkdir -p \"$LOGDIR\"",
+        "",
+        "header=$(head -n 1 \"$MANIFEST\")",
+        "IFS=$'\\t' read -r -a cols <<< \"$header\"",
+        "cmd_col=0",
+        "completed_col=0",
+        "for i in \"${!cols[@]}\"; do",
+        "  if [ \"${cols[$i]}\" = \"command\" ]; then cmd_col=$((i+1)); fi",
+        "  if [ \"${cols[$i]}\" = \"completed\" ]; then completed_col=$((i+1)); fi",
+        "done",
+        "if [ \"$cmd_col\" -eq 0 ]; then",
+        "  echo \"ERROR: manifest missing a 'command' column\" >&2",
+        "  exit 2",
+        "fi",
+        "",
+        "line=$((SLURM_ARRAY_TASK_ID + 1))",
+        "row=$(awk -v n=\"$line\" 'NR==n {print}' \"$MANIFEST\")",
+        "if [ -z \"$row\" ]; then",
+        "  echo \"ERROR: no row for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID (line $line)\" >&2",
+        "  exit 3",
+        "fi",
+        "",
+        "cmd=$(echo \"$row\" | awk -F'\\t' -v c=\"$cmd_col\" '{print $c}')",
+        "if [ -z \"$cmd\" ]; then",
+        "  echo \"ERROR: empty command for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID\" >&2",
+        "  exit 4",
+        "fi",
+        "case \"$cmd\" in",
+        "  *$'\\n'*|*$'\\r'*)",
+        "    echo \"ERROR: command contains newline characters\" >&2",
+        "    exit 5",
+        "    ;;",
+        "esac"
+      )
+
+      if (isTRUE(skip_completed)) {
+        script <- c(script,
+                    "",
+                    "if [ \"$completed_col\" -ne 0 ]; then",
+                    "  done_flag=$(echo \"$row\" | awk -F'\\t' -v c=\"$completed_col\" '{print $c}')",
+                    "  if [ \"$done_flag\" = \"TRUE\" ] || [ \"$done_flag\" = \"true\" ]; then",
+                    "    echo \"Completed=TRUE in manifest; skipping.\"",
+                    "    exit 0",
+                    "  fi",
+                    "fi"
+        )
+      }
+
+      script <- c(script,
+                  "",
+                  "echo \"RUNNING: $cmd\"",
+                  "bash -lc \"$cmd\"",
+                  ""
+      )
+
+      n_rows <- tryCatch(length(readLines(manifest_path, warn = FALSE)), error = function(e) NA_integer_)
+      if (!is.na(n_rows) && n_rows >= 2) {
+        n_jobs <- n_rows - 1
+        script <- sub("#SBATCH --array=1-1", paste0("#SBATCH --array=1-", n_jobs), script, fixed = TRUE)
+      }
+
+      out_dir <- dirname(path)
+      tmp <- tempfile(pattern = "fmriprepper-slurm-", tmpdir = out_dir, fileext = ".sbatch")
+      on.exit({
+        if (file.exists(tmp)) unlink(tmp)
+      }, add = TRUE)
+      writeLines(script, con = tmp)
+      ok <- file.rename(tmp, path)
+      if (!isTRUE(ok) && isTRUE(overwrite) && file.exists(path)) {
+        suppressWarnings(file.remove(path))
+        ok <- file.rename(tmp, path)
+      }
+      if (!isTRUE(ok)) stop("Failed to write Slurm script to: ", path)
+      invisible(path)
+    },
+
+    # ---- Serialization ----
+
+    #' @description
+    #' Serialize plan to list
+    #' @return Named list with plan state
+    as_list = function() {
+      list(
+        spec_version = 1L,
+        engine = self$engine,
+        paths = self$paths,
+        args = self$args,
+        binds = self$binds,
+        env = self$env
+      )
+    },
+
+    #' @description
+    #' Serialize plan to R expression
+    #' @return R expression that recreates the plan
+    as_call = function() {
+      steps <- list()
+
+      steps[[length(steps) + 1]] <- call("<-", as.name("p"), call("fmriprep"))
+
+      et <- self$engine$type %||% "singularity"
+      if (identical(et, "singularity") && !is.null(self$engine$image)) {
+        steps[[length(steps) + 1]] <- private$call_method("engine_singularity",
+                                                          image = self$engine$image,
+                                                          runtime = self$engine$runtime %||% "apptainer"
+        )
+      } else if (identical(et, "docker") && !is.null(self$engine$image)) {
+        steps[[length(steps) + 1]] <- private$call_method("engine_docker",
+                                                          image = self$engine$image,
+                                                          wrapper_binary = self$engine$docker_wrapper %||% "fmriprep-docker"
+        )
+      } else if (identical(et, "native")) {
+        steps[[length(steps) + 1]] <- private$call_method("engine_native",
+                                                          binary = self$engine$binary %||% "fmriprep"
+        )
+      }
+
+      if (!is.null(self$paths$bids)) steps[[length(steps) + 1]] <- private$call_method("bids", self$paths$bids)
+      if (!is.null(self$paths$out)) steps[[length(steps) + 1]] <- private$call_method("out", self$paths$out)
+      if (!is.null(self$paths$work)) steps[[length(steps) + 1]] <- private$call_method("work", self$paths$work)
+
+      if (!is.null(self$args[["participant-label"]])) steps[[length(steps) + 1]] <- private$call_method("participant_labels", self$args[["participant-label"]])
+      if (!is.null(self$args[["session-label"]])) steps[[length(steps) + 1]] <- private$call_method("session_labels", self$args[["session-label"]])
+      if (!is.null(self$args[["task-id"]])) steps[[length(steps) + 1]] <- private$call_method("task_id", self$args[["task-id"]])
+
+      if (!is.null(self$args$nprocs)) steps[[length(steps) + 1]] <- private$call_method("nprocs", self$args$nprocs)
+      if (!is.null(self$args[["omp-nthreads"]])) steps[[length(steps) + 1]] <- private$call_method("omp_nthreads", self$args[["omp-nthreads"]])
+      if (!is.null(self$args$mem)) steps[[length(steps) + 1]] <- private$call_method("mem_mb", self$args$mem)
+
+      if (!is.null(self$args[["output-spaces"]])) steps[[length(steps) + 1]] <- private$call_method("output_spaces", self$args[["output-spaces"]])
+      if (!is.null(self$args[["output-layout"]])) steps[[length(steps) + 1]] <- private$call_method("output_layout", self$args[["output-layout"]])
+
+      if (!is.null(self$args[["fs-license-file"]])) steps[[length(steps) + 1]] <- private$call_method("fs_license", self$args[["fs-license-file"]])
+      if (!is.null(self$args[["fs-subjects-dir"]])) steps[[length(steps) + 1]] <- private$call_method("fs_subjects_dir", self$args[["fs-subjects-dir"]])
+
+      if (!is.null(self$args$skip_bids_validation)) steps[[length(steps) + 1]] <- private$call_method("skip_bids_validation", self$args$skip_bids_validation)
+      if (!is.null(self$args$notrack)) steps[[length(steps) + 1]] <- private$call_method("notrack", self$args$notrack)
+
+      known <- c("participant-label", "session-label", "task-id",
+                 "nprocs", "omp-nthreads", "mem",
+                 "output-spaces", "output-layout",
+                 "fs-license-file", "fs-subjects-dir",
+                 "skip_bids_validation", "notrack")
+      extra <- setdiff(names(self$args), known)
+      for (k in extra) {
+        steps[[length(steps) + 1]] <- private$call_method("set", k, self$args[[k]])
+      }
+
+      if (length(self$binds)) {
+        for (b in self$binds) steps[[length(steps) + 1]] <- private$call_method("bind", b)
+      }
+      if (length(self$env)) {
+        for (nm in names(self$env)) steps[[length(steps) + 1]] <- private$call_method("env_set", nm, self$env[[nm]])
+      }
+
+      steps[[length(steps) + 1]] <- as.name("p")
+
+      as.call(c(as.name("{"), steps))
+    },
+
+    #' @description
+    #' Generate R code string that recreates this plan
+    #' @param var Variable name to assign the plan to
+    #' @param width Maximum line width for deparse
+    #' @param include_library Include library() call
+    #' @param package Package name for library() call
+    #' @return Character string of R code
+    as_code = function(var = "plan",
+                       width = 80,
+                       include_library = FALSE,
+                       package = NULL) {
+      if (!nzchar(var)) stop("as_code(): var must be a non-empty string.")
+
+      # Wrap as_call() in local() so 'p' doesn't leak into the global env
+      expr <- call("<-", as.name(var), call("local", self$as_call()))
+
+      lines <- deparse(expr, width.cutoff = width)
+
+      if (isTRUE(include_library)) {
+        if (is.null(package) || !nzchar(package)) {
+          lines <- c("# NOTE: load your package first, e.g. library(<yourpkg>)", lines)
+        } else {
+          lines <- c(paste0("library(", package, ")"), lines)
+        }
+      }
+
+      paste(lines, collapse = "\n")
+    },
+
+    #' @description
+    #' Validate runtime environment
+    #' @param strict Throw errors on failures (vs return issues)
+    #' @param verbose Print summary
+    #' @param check_docker_daemon Check if Docker daemon is running
+    #' @return List with ok, engine, errors, warnings, info (invisibly)
+    validate_runtime = function(strict = TRUE,
+                                verbose = TRUE,
+                                check_docker_daemon = FALSE) {
+      issues <- list(errors = character(), warnings = character(), info = character())
+
+      add_err  <- function(...) issues$errors   <<- c(issues$errors,   paste0(...))
+      add_warn <- function(...) issues$warnings <<- c(issues$warnings, paste0(...))
+      add_info <- function(...) issues$info     <<- c(issues$info,     paste0(...))
+
+      et <- self$engine$type %||% "singularity"
+
+      # ---- path checks ----
+      if (is.null(self$paths$bids)) {
+        add_err("bids() is not set.")
+      } else if (!dir.exists(self$paths$bids)) {
+        add_err("bids_dir does not exist: ", self$paths$bids)
+      }
+
+      if (is.null(self$paths$out)) {
+        add_err("out() is not set.")
+      } else {
+        if (dir.exists(self$paths$out)) {
+          if (file.access(self$paths$out, 2) != 0) {
+            add_warn("output_dir exists but may not be writable: ", self$paths$out)
+          }
+        } else {
+          if (identical(et, "singularity")) {
+            add_err("output_dir does not exist (required for Apptainer/Singularity bind): ", self$paths$out,
+                    "\nCreate it with: dir.create('", self$paths$out, "', recursive=TRUE)")
+          } else {
+            add_warn("output_dir does not exist yet: ", self$paths$out,
+                     "\n(Consider creating it to avoid permissions surprises.)")
+          }
+        }
+      }
+
+      # Work dir: may be templated; resolve using a sample subject if possible
+      sample_sub <- NULL
+      if (!is.null(self$args[["participant-label"]]) && length(self$args[["participant-label"]]) >= 1) {
+        sample_sub <- self$args[["participant-label"]][[1]]
+      } else if (!is.null(self$paths$bids) && dir.exists(self$paths$bids)) {
+        subs <- tryCatch(self$discover_subjects(), error = function(e) character(0))
+        if (length(subs) >= 1) sample_sub <- subs[[1]]
+      }
+      if (is.null(sample_sub)) sample_sub <- "TEST"
+
+      if (is.null(self$paths$work)) {
+        add_err("work() is not set (recommended/needed for resume and batching).")
+      } else {
+        w_resolved <- private$resolve_work_dir(sample_sub)
+        if (is.null(w_resolved)) {
+          add_err("work() could not be resolved.")
+        } else if (dir.exists(w_resolved)) {
+          if (file.access(w_resolved, 2) != 0) add_warn("work_dir exists but may not be writable: ", w_resolved)
+        } else {
+          if (identical(et, "singularity")) {
+            add_err("work_dir does not exist (required for Apptainer/Singularity bind): ", w_resolved,
+                    "\nCreate it with: dir.create('", w_resolved, "', recursive=TRUE)")
+          } else {
+            add_warn("work_dir does not exist yet: ", w_resolved,
+                     "\n(Docker may create it as root; consider pre-creating it.)")
+          }
+        }
+      }
+
+      # ---- engine checks ----
+      if (identical(et, "native")) {
+        bin <- self$engine$binary %||% "fmriprep"
+        found <- Sys.which(bin)
+        if (!nzchar(found)) add_err("Native engine: cannot find binary on PATH: ", bin)
+        if (nzchar(found)) add_info("Native engine: fmriprep binary: ", found)
+
+      } else if (identical(et, "docker")) {
+        wrapper <- self$engine$docker_wrapper %||% "fmriprep-docker"
+        wpath <- Sys.which(wrapper)
+        if (!nzchar(wpath)) add_err("Docker engine: cannot find wrapper on PATH: ", wrapper)
+        if (nzchar(wpath)) add_info("Docker engine: wrapper: ", wpath)
+
+        dpath <- Sys.which("docker")
+        if (!nzchar(dpath)) add_err("Docker engine: cannot find 'docker' on PATH.")
+        if (nzchar(dpath)) add_info("Docker engine: docker: ", dpath)
+
+        if (is.null(self$engine$image) || !nzchar(self$engine$image)) {
+          add_err("Docker engine: image is not set.")
+        } else {
+          add_info("Docker engine: image: ", self$engine$image)
+        }
+
+        if (isTRUE(check_docker_daemon) && nzchar(dpath)) {
+          status <- tryCatch(system2("docker", "info", stdout = FALSE, stderr = FALSE), error = function(e) 999L)
+          if (!identical(status, 0L)) {
+            msg <- "Docker daemon check failed: `docker info` did not succeed. Is Docker running / do you have permission?"
+            if (isTRUE(strict)) add_err(msg) else add_warn(msg)
+          } else {
+            add_info("Docker daemon check: OK (`docker info` succeeded).")
+          }
+        }
+
+      } else if (identical(et, "singularity")) {
+        runtime <- self$engine$runtime %||% "apptainer"
+        rpath <- Sys.which(runtime)
+        if (!nzchar(rpath)) add_err("Singularity engine: cannot find runtime on PATH: ", runtime)
+        if (nzchar(rpath)) add_info("Singularity engine: runtime: ", rpath)
+
+        img <- self$engine$image
+        if (is.null(img) || !nzchar(img)) {
+          add_err("Singularity engine: image is not set.")
+        } else {
+          if (grepl("^[A-Za-z]+://", img)) {
+            add_info("Singularity engine: image is a URI (not a local file): ", img)
+          } else if (!file.exists(img)) {
+            add_err("Singularity engine: image file does not exist: ", img)
+          } else {
+            add_info("Singularity engine: image file: ", normalizePath(img, mustWork = FALSE))
+          }
+        }
+
+        # Check bind host paths exist
+        if (length(self$binds)) {
+          for (b in self$binds) {
+            host <- sub(":.*$", "", b)
+            host <- path.expand(host)
+            host <- normalizePath(host, mustWork = FALSE)
+            if (!file.exists(host) && !dir.exists(host)) {
+              add_warn("Bind host path does not exist: ", host, "  (from bind spec: ", b, ")")
+            }
+          }
+        }
+
+      } else {
+        add_err("Unknown engine type: ", et)
+      }
+
+      ok <- length(issues$errors) == 0L
+
+      if (isTRUE(verbose)) {
+        cat("Runtime validation:\n")
+        cat("  engine:", et, "\n")
+        if (length(issues$info)) {
+          cat("  info:\n")
+          for (m in issues$info) cat("   - ", m, "\n", sep = "")
+        }
+        if (length(issues$warnings)) {
+          cat("  warnings:\n")
+          for (m in issues$warnings) cat("   - ", m, "\n", sep = "")
+        }
+        if (length(issues$errors)) {
+          cat("  errors:\n")
+          for (m in issues$errors) cat("   - ", m, "\n", sep = "")
+        }
+        cat("  ok:", ok, "\n")
+      }
+
+      if (!ok && isTRUE(strict)) {
+        stop(paste(c("Runtime validation failed:", issues$errors), collapse = "\n- "), call. = FALSE)
+      }
+
+      invisible(c(list(ok = ok, engine = et), issues))
+    },
+
+    # ---- Execution ----
+
+    #' @description
+    #' Execute commands
+    #' @param batch Process all subjects
+    #' @param skip_completed Skip completed subjects
+    #' @param parallel Number of parallel processes
+    #' @param dry_run Return commands without executing
+    #' @return Commands (invisibly)
+    run = function(batch = TRUE, skip_completed = TRUE, parallel = 1, dry_run = FALSE) {
+      cmds <- self$commands(batch = batch, skip_completed = skip_completed)
+      if (dry_run) return(cmds)
+
+      if (!requireNamespace("processx", quietly = TRUE)) {
+        stop("To run(), please install processx (or implement your own system2 runner).")
+      }
+
+      if (parallel <= 1L) {
+        for (cmd in cmds) processx::run("bash", c("-lc", cmd), echo = TRUE, error_on_status = TRUE)
+      } else {
+        if (!requireNamespace("parallel", quietly = TRUE)) stop("parallel package missing.")
+        parallel::mclapply(cmds, function(cmd) {
+          processx::run("bash", c("-lc", cmd), echo = TRUE, error_on_status = TRUE)
+        }, mc.cores = parallel)
+      }
+
+      invisible(cmds)
+    },
+
+    #' @description
+    #' Validate plan readiness
+    #' @return TRUE (invisibly)
+    assert_ready = function() {
+      if (is.null(self$paths$bids)) stop("bids() not set")
+      if (is.null(self$paths$out)) stop("out() not set")
+      if (is.null(self$paths$work)) stop("work() not set (critical for resume)")
+      if (self$engine$type %in% c("docker", "singularity") && is.null(self$engine$image)) {
+        stop("engine image not set")
+      }
+      invisible(TRUE)
+    }
+  ),
+
+  private = list(
+    sh = function(x) shQuote(x, type = "sh"),
+
+    assert_no_newlines = function(x, what = "value") {
+      if (length(x) != 1 || is.na(x)) stop(what, " must be a single, non-NA string.")
+      x <- as.character(x)
+      if (grepl("[\r\n]", x)) stop(what, " must not contain newlines.")
+      invisible(TRUE)
+    },
+
+    validate_env_name = function(name) {
+      if (length(name) != 1 || is.na(name)) stop("env_set/env_unset: name must be a single, non-NA string.")
+      name <- as.character(name)
+      if (!nzchar(name)) stop("env_set/env_unset: name must be non-empty.")
+      if (!grepl("^[A-Za-z_][A-Za-z0-9_]*$", name)) {
+        stop("Invalid environment variable name: ", name)
+      }
+      name
+    },
+
+    validate_subject_label = function(sub, context = "subject") {
+      if (length(sub) != 1 || is.na(sub)) stop(context, ": subject label must be a single, non-NA string.")
+      sub <- as.character(sub)
+      sub <- sub("^sub-", "", sub)
+      if (!nzchar(sub)) stop(context, ": subject label must be non-empty.")
+      if (!grepl("^[A-Za-z0-9]+$", sub)) {
+        stop(context, ": invalid subject label: ", sub, " (expected only letters/digits, without 'sub-').")
+      }
+      sub
+    },
+
+    assert_secure_file = function(path, what = "path") {
+      link <- Sys.readlink(path)
+      if (nzchar(link)) stop(what, " must not be a symlink: ", path)
+
+      fi <- file.info(path)
+      if (is.na(fi$isdir) || isTRUE(fi$isdir)) stop(what, " must be a regular file: ", path)
+
+      mode <- fi$mode
+      if (!is.null(mode) && !is.na(mode)) {
+        bad_mask <- as.integer(as.octmode("022"))
+        if (bitwAnd(as.integer(mode), bad_mask) != 0L) {
+          stop(what, " is group/other-writable (refusing for safety): ", path)
+        }
+      }
+
+      invisible(TRUE)
+    },
+
+    is_template = function(path) {
+      isTRUE(grepl("\\{subject\\}|\\{sub\\}", path))
+    },
+
+    resolve_work_dir = function(sub) {
+      w <- self$paths$work
+      if (is.null(w)) return(NULL)
+      sub <- private$validate_subject_label(sub, context = "resolve_work_dir()")
+      w <- gsub("\\{subject\\}", sub, w)
+      w <- gsub("\\{sub\\}", sub, w)
+      normalizePath(w, mustWork = FALSE)
+    },
+
+    call_method = function(name, ...) {
+      as.call(c(list(call("$", as.name("p"), as.name(name))), list(...)))
+    },
+
+    render_fmriprep_args = function(sub, work_dir) {
+      a <- self$args
+      a[["participant-label"]] <- sub
+
+      pos <- c(self$paths$bids, self$paths$out, "participant")
+      named <- c("-w", work_dir)
+
+      flags <- unlist(lapply(names(a), function(k) {
+        v <- a[[k]]
+        if (isFALSE(v) || is.null(v)) return(character(0))
+        if (isTRUE(v)) return(paste0("--", k))
+        c(paste0("--", k), as.character(v))
+      }), use.names = FALSE)
+
+      c(pos, named, flags)
+    },
+
+    render_native = function(f_args) {
+      binary <- self$engine$binary %||% "fmriprep"
+      paste(c(binary, vapply(f_args, private$sh, character(1))), collapse = " ")
+    },
+
+    render_docker = function(f_args, work_dir) {
+      wrapper <- self$engine$docker_wrapper %||% "fmriprep-docker"
+      f_args2 <- f_args
+
+      w_idx <- match("-w", f_args2)
+      if (!is.na(w_idx) && length(f_args2) >= w_idx + 1) {
+        f_args2 <- f_args2[-c(w_idx, w_idx + 1)]
+      }
+
+      cmd <- c(wrapper, "-i", self$engine$image, "-w", work_dir, f_args2)
+      paste(vapply(cmd, private$sh, character(1)), collapse = " ")
+    },
+
+    render_singularity = function(f_args, work_dir) {
+      runtime <- self$engine$runtime %||% "apptainer"
+
+      binds <- c(
+        paste0(self$paths$bids, ":/data:ro"),
+        paste0(self$paths$out, ":/out"),
+        paste0(work_dir, ":/work"),
+        self$binds
+      )
+      bind_args <- as.vector(rbind(rep("-B", length(binds)), binds))
+
+      f_args2 <- f_args
+      f_args2[1] <- "/data"
+      f_args2[2] <- "/out"
+      w_idx <- match("-w", f_args2)
+      if (!is.na(w_idx)) f_args2[w_idx + 1] <- "/work"
+
+      env_prefix <- character(0)
+      if (length(self$env)) {
+        env_prefix <- paste0(names(self$env), "=", vapply(self$env, private$sh, character(1)))
+      }
+
+      cmd <- c(runtime, "run", "--cleanenv", bind_args, self$engine$image, f_args2)
+      paste(c(env_prefix, vapply(cmd, private$sh, character(1))), collapse = " ")
+    }
+  )
+)
