@@ -10,8 +10,9 @@
 #' including execution engine (native/Docker/Singularity), paths, arguments,
 #' bind mounts, and environment variables.
 #'
+#' @importFrom R6 R6Class
 #' @export
-FmriprepPlan <- R6::R6Class(
+FmriprepPlan <- R6Class(
   "FmriprepPlan",
   public = list(
     #' @field engine List containing engine configuration (type, image, runtime, binary, docker_wrapper)

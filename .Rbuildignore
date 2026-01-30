@@ -1,0 +1,5 @@
+^\.beads$
+^\.git$
+^docs$
+^\.\.Rcheck$
+^AGENTS\.md$

@@ -2,8 +2,9 @@ Package: fmriprepper
 Title: Fluent API for fMRIPrep Workflow Management
 Version: 0.1.0
 Authors@R:
-    person("Brad", "Buchsbaum", , "brad.buchsbaum@gmail.com", role = c("aut", "cre"),
-           comment = c(ORCID = "0000-0002-4116-1268"))
+    person("Brad", "Buchsbaum", email = "brad.buchsbaum@gmail.com", role = c("aut", "cre"))
+Author: Brad Buchsbaum [aut, cre]
+Maintainer: Brad Buchsbaum <brad.buchsbaum@gmail.com>
 Description: Provides a fluent R6 API to construct, batch, and execute fMRIPrep
     preprocessing commands across native, Docker, and Singularity/Apptainer
     execution environments. Features include lab-wide configurable defaults,
