@@ -140,9 +140,23 @@ test_that("filter sets tasks", {
 test_that("filter sets runs", {
   fmriprep_defaults_reset()
 
+  tmp_dir <- tempfile()
+  dir.create(tmp_dir)
+  old <- Sys.getenv("FMRIPREPPER_FILTER_DIR", unset = NA_character_)
+  Sys.setenv(FMRIPREPPER_FILTER_DIR = tmp_dir)
+  on.exit({
+    if (!is.na(old)) Sys.setenv(FMRIPREPPER_FILTER_DIR = old) else Sys.unsetenv("FMRIPREPPER_FILTER_DIR")
+    unlink(tmp_dir, recursive = TRUE)
+  }, add = TRUE)
+
   plan <- fmriprep()$filter(runs = 1:3)
 
-  expect_equal(plan$args[["run-label"]], 1:3)
+  path <- plan$args[["bids-filter-file"]]
+  expect_true(nzchar(path))
+  expect_true(file.exists(path))
+  txt <- paste(readLines(path, warn = FALSE), collapse = "\n")
+  expect_true(grepl("\"run\"", txt, fixed = TRUE))
+  expect_true(grepl("\"1\"", txt) || grepl("\"01\"", txt))
 })
 
 test_that("filter combines multiple filters", {

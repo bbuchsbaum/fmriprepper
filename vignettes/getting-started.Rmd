@@ -170,3 +170,144 @@ To inspect what would run:
 ```{r eval=FALSE}
 plan$run(batch = TRUE, skip_completed = TRUE, dry_run = TRUE)
 ```
+
+## Output space shortcuts
+
+Common output space configurations have shortcut methods:
+
+```{r eval=FALSE}
+# Standard volumetric (MNI152NLin2009cAsym at 2mm)
+plan$spaces_volumetric()
+
+# Surface spaces (fsaverage and fsLR)
+plan$spaces_surface()
+
+# Native spaces (T1w and fsnative)
+plan$spaces_native()
+
+# Comprehensive: all of the above
+plan$spaces_all()
+```
+
+Custom resolutions and densities:
+
+```{r eval=FALSE}
+plan$spaces_volumetric(res = "1")           # 1mm resolution
+plan$spaces_surface(fsaverage_den = "41k")  # Higher density
+```
+
+## Advanced filtering
+
+The `filter()` method combines subject, session, task, and run selection:
+```{r eval=FALSE}
+plan$filter(
+  subjects = c("01", "02", "03"),
+  sessions = "baseline",
+  tasks = c("rest", "nback"),
+  runs = 1:2
+)
+```
+
+Note: fMRIPrep does not provide a dedicated `--run-*` CLI flag; when `runs` is set,
+`fmriprepper` writes a small BIDS filter file and passes it via `--bids-filter-file`.
+If you need full control, you can set your own filter file with:
+
+```{r eval=FALSE}
+plan$set("bids-filter-file", "/path/to/bids_filter.json")
+```
+
+Discover available sessions and tasks from your BIDS directory:
+
+```{r eval=FALSE}
+plan$discover_sessions()
+#> [1] "baseline" "followup"
+
+plan$discover_tasks()
+#> [1] "nback" "rest"
+```
+
+## Dry run validation
+
+Before submitting jobs, run a comprehensive pre-flight check:
+
+```{r eval=FALSE}
+plan$dry_run(verbose = TRUE)
+#> Dry Run Validation
+#> --------------------------------------------------
+#>   ✓ BIDS directory exists (45 subjects)
+#>   ✓ Output directory (exists)
+#>   ✓ Work directory (/work/fmriprep/sub-{subject})
+#>   ✓ Singularity image (apptainer) (fmriprep.sif)
+#>   ✓ FreeSurfer license (valid)
+#>
+#> Subjects: 45 total | 12 completed | 33 pending
+#>
+#> Sample command (first pending subject):
+#> apptainer run --cleanenv -B /data:/data:ro ...
+#>
+#> Ready to run!
+```
+
+## Resource estimation
+
+Let fmriprepper analyze your dataset and suggest resource settings:
+
+```{r eval=FALSE}
+plan$estimate_resources()
+#> Dataset Analysis
+#> --------------------------------------------------
+#>   Subjects: 45
+#>   Sessions: 2 (baseline, followup)
+#>   Tasks: 3 (rest, nback, motor)
+#>   Avg runs/subject: 6.0
+#>
+#> Recommended Resources
+#> --------------------------------------------------
+#>   nprocs: 16
+#>   omp_nthreads: 8
+#>   mem_mb: 40000 (40.0 GB)
+#>   time: 36:00:00
+#>
+#> Apply with:
+#>   plan$nprocs(16)$omp_nthreads(8)$mem_mb(40000)
+```
+
+## Batch wave processing
+
+For clusters with job limits or quotas, split subjects into waves:
+
+```{r eval=FALSE}
+# Get wave structure
+waves <- plan$batch_waves(size = 10)
+#> $wave_1: 01, 02, 03, 04, 05, 06, 07, 08, 09, 10
+#> $wave_2: 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+#> ...
+
+# Write separate manifests per wave
+plan$write_wave_manifests(
+  "manifests/wave_{wave}.tsv",
+  size = 10
+)
+```
+
+## Configuration profiles
+
+Save and reuse configurations across projects:
+
+```{r eval=FALSE}
+# Save current configuration (excludes project-specific paths)
+plan$save_profile("hpc-standard")
+
+# In a new project, load the profile
+new_plan <- fmriprep()$
+  load_profile("hpc-standard")$
+  bids("/new/project/bids")$
+  out("/new/project/derivatives")$
+  work("/new/project/work/{subject}")
+
+# List available profiles
+plan$list_profiles()
+#> [1] "hpc-standard" "minimal" "publication"
+```
+
+Profiles store engine settings, resource limits, bind mounts, and environment variables—everything except project-specific paths.

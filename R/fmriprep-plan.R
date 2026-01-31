@@ -726,7 +726,8 @@ FmriprepPlan <- R6::R6Class(
     #' @param subjects Character vector of subject labels (optional)
     #' @param sessions Character vector of session labels (optional)
     #' @param tasks Character vector of task IDs (optional)
-    #' @param runs Integer vector of run numbers (optional)
+    #' @param runs Run labels (numeric or character). When set, a small BIDS
+    #'   filter file is written and passed via --bids-filter-file.
     #' @return self (invisibly)
     filter = function(subjects = NULL, sessions = NULL, tasks = NULL, runs = NULL) {
       if (!is.null(subjects)) {
@@ -745,11 +746,14 @@ FmriprepPlan <- R6::R6Class(
         self$args[["task-id"]] <- tasks
       }
       if (!is.null(runs)) {
-        runs <- as.integer(runs)
-        if (any(is.na(runs)) || any(runs < 1L)) {
-          stop("filter(runs): run numbers must be positive integers.")
-        }
-        self$args[["run-label"]] <- runs
+        runs <- private$validate_run_label(runs, context = "filter(runs)")
+
+        spec <- list(bold = list(datatype = "func", suffix = "bold", run = runs))
+        if (!is.null(sessions)) spec$bold$session <- sessions
+        if (!is.null(tasks)) spec$bold$task <- tasks
+
+        filter_path <- private$write_bids_filter_file(spec)
+        self$args[["bids-filter-file"]] <- filter_path
       }
       invisible(self)
     },
@@ -1733,6 +1737,87 @@ FmriprepPlan <- R6::R6Class(
         stop(context, ": invalid task id: ", task, " (expected only letters/digits, without 'task-').")
       }
       task
+    },
+
+    validate_run_label = function(run, context = "run") {
+      if (length(run) < 1L) stop(context, ": run label(s) must be non-empty.")
+
+      if (is.numeric(run) || is.integer(run)) {
+        run <- as.integer(run)
+        if (any(is.na(run)) || any(run < 1L)) {
+          stop(context, ": run numbers must be positive integers.")
+        }
+        # Include both padded and unpadded variants to match common BIDS conventions.
+        run2 <- unique(c(as.character(run), sprintf("%02d", run)))
+        return(sort(run2))
+      }
+
+      run <- as.character(run)
+      run <- sub("^run-", "", run)
+      bad <- !nzchar(run) | !grepl("^[A-Za-z0-9]+$", run)
+      if (any(bad)) stop(context, ": invalid run label: ", paste(unique(run[bad]), collapse = ", "))
+      sort(unique(run))
+    },
+
+    bids_filter_dir = function() {
+      base <- Sys.getenv("FMRIPREPPER_FILTER_DIR", "")
+      if (!nzchar(base)) base <- file.path(Sys.getenv("HOME"), ".fmriprepper", "filters")
+      if (!dir.exists(base)) dir.create(base, recursive = TRUE)
+      base
+    },
+
+    json_escape = function(x) {
+      x <- gsub("\\\\", "\\\\\\\\", x)
+      x <- gsub("\"", "\\\\\"", x)
+      x
+    },
+
+    to_json = function(x) {
+      if (is.null(x)) return("null")
+
+      if (is.list(x)) {
+        # Named list => object
+        nms <- names(x)
+        if (!is.null(nms) && any(nzchar(nms))) {
+          parts <- character(0)
+          for (nm in nms) {
+            parts <- c(parts, paste0("\"", private$json_escape(nm), "\":", private$to_json(x[[nm]])))
+          }
+          return(paste0("{", paste(parts, collapse = ","), "}"))
+        }
+
+        # Unnamed list => array
+        vals <- vapply(x, private$to_json, character(1))
+        return(paste0("[", paste(vals, collapse = ","), "]"))
+      }
+
+      if (is.logical(x)) return(ifelse(isTRUE(x), "true", "false"))
+      if (is.numeric(x) || is.integer(x)) return(as.character(x))
+
+      if (is.character(x)) {
+        if (length(x) == 1L) return(paste0("\"", private$json_escape(x), "\""))
+        vals <- paste0("\"", vapply(x, private$json_escape, character(1)), "\"")
+        return(paste0("[", paste(vals, collapse = ","), "]"))
+      }
+
+      stop("Unsupported JSON value type: ", paste(class(x), collapse = "/"))
+    },
+
+    write_bids_filter_file = function(spec, overwrite = TRUE) {
+      path_base <- private$bids_filter_dir()
+
+      label <- paste0(
+        "runs_", paste(spec$bold$run %||% "none", collapse = "-"),
+        "_ses_", paste(spec$bold$session %||% "none", collapse = "-"),
+        "_task_", paste(spec$bold$task %||% "none", collapse = "-")
+      )
+      label <- gsub("[^A-Za-z0-9_-]+", "_", label)
+      label <- substr(label, 1, 160)
+
+      path <- file.path(path_base, paste0("bids-filter-", label, ".json"))
+      json <- private$to_json(spec)
+      private$atomic_write_lines(json, path = path, overwrite = overwrite, tmp_prefix = "fmriprepper-bids-filter-")
+      path
     },
 
     validate_bind_spec = function(spec, context = "bind") {
