@@ -257,7 +257,10 @@ FmriprepPlan <- R6::R6Class(
     #' @param x Character vector of session labels
     #' @return self (invisibly)
     session_labels = function(x) {
-      self$args[["session-label"]] <- as.character(x)
+      x <- as.character(x)
+      x <- sub("^ses-", "", x)
+      x <- unname(vapply(x, private$validate_session_label, character(1), context = "session_labels()"))
+      self$args[["session-label"]] <- x
       invisible(self)
     },
 
@@ -266,7 +269,8 @@ FmriprepPlan <- R6::R6Class(
     #' @param x Task ID string
     #' @return self (invisibly)
     task_id = function(x) {
-      self$args[["task-id"]] <- as.character(x)
+      x <- private$validate_task_id(x, context = "task_id()")
+      self$args[["task-id"]] <- x
       invisible(self)
     },
 
@@ -376,6 +380,8 @@ FmriprepPlan <- R6::R6Class(
     #' @param spec Bind specification string (e.g., "/host/path:/container/path")
     #' @return self (invisibly)
     bind = function(spec) {
+      spec <- as.character(spec)
+      spec <- unname(vapply(spec, private$validate_bind_spec, character(1), context = "bind()"))
       self$binds <- unique(c(self$binds, spec))
       invisible(self)
     },
@@ -604,7 +610,8 @@ FmriprepPlan <- R6::R6Class(
       if (is.null(bd)) stop("bids() must be set before discovering subjects.")
       subs <- list.dirs(bd, full.names = FALSE, recursive = FALSE)
       subs <- subs[grepl("^sub-[A-Za-z0-9]+$", subs)]
-      sub("^sub-", "", subs)
+      subs <- sub("^sub-", "", subs)
+      sort(subs)
     },
 
     #' @description
@@ -740,6 +747,9 @@ FmriprepPlan <- R6::R6Class(
       )
 
       out_dir <- dirname(path)
+      if (!dir.exists(out_dir)) {
+        stop("Output directory does not exist: ", out_dir, "\nCreate it with: dir.create('", out_dir, "', recursive=TRUE)")
+      }
       tmp <- tempfile(pattern = "fmriprepper-manifest-", tmpdir = out_dir, fileext = paste0(".", format))
       on.exit({
         if (file.exists(tmp)) unlink(tmp)
@@ -756,14 +766,7 @@ FmriprepPlan <- R6::R6Class(
         jsonlite::write_json(df, path = tmp, dataframe = "rows", auto_unbox = TRUE, pretty = TRUE)
       }
 
-      ok <- file.rename(tmp, path)
-      if (!isTRUE(ok) && isTRUE(overwrite) && file.exists(path)) {
-        suppressWarnings(file.remove(path))
-        ok <- file.rename(tmp, path)
-      }
-      if (!isTRUE(ok)) stop("Failed to write manifest to: ", path)
-
-      invisible(path)
+      private$atomic_rename_tmp(tmp, path = path, overwrite = overwrite)
     },
 
     #' @description
@@ -1184,6 +1187,61 @@ FmriprepPlan <- R6::R6Class(
       sub
     },
 
+    validate_session_label = function(ses, context = "session") {
+      if (length(ses) != 1 || is.na(ses)) stop(context, ": session label must be a single, non-NA string.")
+      ses <- as.character(ses)
+      ses <- sub("^ses-", "", ses)
+      if (!nzchar(ses)) stop(context, ": session label must be non-empty.")
+      if (!grepl("^[A-Za-z0-9]+$", ses)) {
+        stop(context, ": invalid session label: ", ses, " (expected only letters/digits, without 'ses-').")
+      }
+      ses
+    },
+
+    validate_task_id = function(task, context = "task") {
+      if (length(task) != 1 || is.na(task)) stop(context, ": task id must be a single, non-NA string.")
+      task <- as.character(task)
+      task <- sub("^task-", "", task)
+      if (!nzchar(task)) stop(context, ": task id must be non-empty.")
+      if (!grepl("^[A-Za-z0-9]+$", task)) {
+        stop(context, ": invalid task id: ", task, " (expected only letters/digits, without 'task-').")
+      }
+      task
+    },
+
+    validate_bind_spec = function(spec, context = "bind") {
+      private$assert_no_newlines(spec, what = paste0(context, " spec"))
+      spec <- as.character(spec)
+      if (!nzchar(spec)) stop(context, ": bind spec must be non-empty.")
+
+      parts <- strsplit(spec, ":", fixed = TRUE)[[1]]
+      if (length(parts) < 2L || length(parts) > 3L) {
+        stop(context, ": invalid bind spec: ", spec, " (expected 'host:container' or 'host:container:ro|rw').")
+      }
+
+      host <- parts[[1]]
+      container <- parts[[2]]
+      opts <- if (length(parts) == 3L) parts[[3]] else NULL
+
+      if (!nzchar(host)) stop(context, ": bind spec host path must be non-empty: ", spec)
+      if (!nzchar(container)) stop(context, ": bind spec container path must be non-empty: ", spec)
+      if (!startsWith(container, "/")) {
+        stop(context, ": bind spec container path must be absolute (start with '/'): ", spec)
+      }
+
+      host <- private$normalize_path(host, what = paste0(context, "(host)"))
+
+      if (!is.null(opts)) {
+        if (!nzchar(opts)) stop(context, ": bind spec options must be non-empty when provided: ", spec)
+        if (!opts %in% c("ro", "rw")) {
+          stop(context, ": invalid bind spec options: ", opts, " (expected 'ro' or 'rw').")
+        }
+        return(paste0(host, ":", container, ":", opts))
+      }
+
+      paste0(host, ":", container)
+    },
+
     assert_secure_file = function(path, what = "path") {
       link <- Sys.readlink(path)
       if (nzchar(link)) stop(what, " must not be a symlink: ", path)
@@ -1202,10 +1260,36 @@ FmriprepPlan <- R6::R6Class(
       invisible(TRUE)
     },
 
+    atomic_rename_tmp = function(tmp, path, overwrite = FALSE) {
+      if (file.exists(path) && isTRUE(file.info(path)$isdir)) stop("Path is a directory: ", path)
+
+      ok <- file.rename(tmp, path)
+      if (isTRUE(ok)) return(invisible(path))
+
+      if (!isTRUE(overwrite) || !file.exists(path)) stop("Failed to write file to: ", path)
+
+      out_dir <- dirname(path)
+      backup <- tempfile(pattern = "fmriprepper-backup-", tmpdir = out_dir)
+      on.exit({
+        if (file.exists(backup)) unlink(backup)
+      }, add = TRUE)
+
+      if (!isTRUE(file.rename(path, backup))) stop("Failed to overwrite file (could not create backup): ", path)
+      ok <- file.rename(tmp, path)
+      if (isTRUE(ok)) return(invisible(path))
+
+      # Best-effort restore
+      suppressWarnings(file.rename(backup, path))
+      stop("Failed to overwrite file at: ", path)
+    },
+
     atomic_write_lines = function(lines, path, overwrite = FALSE, tmp_prefix = "fmriprepper-") {
       if (file.exists(path) && !isTRUE(overwrite)) stop("File exists: ", path, " (set overwrite=TRUE)")
 
       out_dir <- dirname(path)
+      if (!dir.exists(out_dir)) {
+        stop("Output directory does not exist: ", out_dir, "\nCreate it with: dir.create('", out_dir, "', recursive=TRUE)")
+      }
       tmp <- tempfile(pattern = tmp_prefix, tmpdir = out_dir)
       on.exit({
         if (file.exists(tmp)) unlink(tmp)
@@ -1213,13 +1297,7 @@ FmriprepPlan <- R6::R6Class(
 
       writeLines(lines, con = tmp)
 
-      ok <- file.rename(tmp, path)
-      if (!isTRUE(ok) && isTRUE(overwrite) && file.exists(path)) {
-        suppressWarnings(file.remove(path))
-        ok <- file.rename(tmp, path)
-      }
-      if (!isTRUE(ok)) stop("Failed to write file to: ", path)
-      invisible(path)
+      private$atomic_rename_tmp(tmp, path = path, overwrite = overwrite)
     },
 
     validate_slurm_job_name = function(x, what = "job_name") {

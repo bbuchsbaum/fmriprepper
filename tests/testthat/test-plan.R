@@ -98,6 +98,24 @@ test_that("bind() accumulates unique binds", {
   expect_true("/host2:/container2" %in% plan$binds)
 })
 
+test_that("session_labels() validates and strips ses- prefix", {
+  plan <- fmriprep()$session_labels(c("ses-01", "02"))
+  expect_equal(plan$args[["session-label"]], c("01", "02"))
+  expect_error(fmriprep()$session_labels("bad-01"), "invalid session label")
+})
+
+test_that("task_id() validates and strips task- prefix", {
+  plan <- fmriprep()$task_id("task-rest")
+  expect_equal(plan$args[["task-id"]], "rest")
+  expect_error(fmriprep()$task_id("bad-rest"), "invalid task id")
+})
+
+test_that("bind() validates bind spec format", {
+  expect_error(fmriprep()$bind("no_colon"), "invalid bind spec")
+  expect_error(fmriprep()$bind("/host:container"), "container path must be absolute")
+  expect_error(fmriprep()$bind("/host:/container:badopt"), "invalid bind spec options")
+})
+
 test_that("env_set and env_unset manage environment", {
   plan <- fmriprep()$
     env_set("MY_VAR", "value1")$
