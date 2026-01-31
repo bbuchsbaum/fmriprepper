@@ -485,6 +485,58 @@ FmriprepPlan <- R6::R6Class(
       invisible(self)
     },
 
+    # ---- Output Space Shortcuts ----
+
+    #' @description
+    #' Set volumetric output spaces (MNI152NLin2009cAsym at 2mm)
+    #' @param res Resolution string (default "2")
+    #' @return self (invisibly)
+    spaces_volumetric = function(res = "2") {
+      self$output_spaces(paste0("MNI152NLin2009cAsym:res-", res))
+      invisible(self)
+    },
+
+    #' @description
+    #' Set surface output spaces (fsaverage and fsLR)
+    #' @param fsaverage_den Density for fsaverage (default "10k")
+    #' @param fslr_den Density for fsLR (default "32k")
+    #' @return self (invisibly)
+    spaces_surface = function(fsaverage_den = "10k", fslr_den = "32k") {
+      spaces <- c(
+        paste0("fsaverage:den-", fsaverage_den),
+        paste0("fsLR:den-", fslr_den)
+      )
+      self$output_spaces(spaces)
+      invisible(self)
+    },
+
+    #' @description
+    #' Set native space outputs (T1w and fsnative)
+    #' @return self (invisibly)
+    spaces_native = function() {
+      self$output_spaces(c("T1w", "fsnative"))
+      invisible(self)
+    },
+
+    #' @description
+    #' Set comprehensive output spaces (volumetric + surface + native)
+    #' @param vol_res Volumetric resolution (default "2")
+    #' @param fsaverage_den fsaverage density (default "10k")
+    #' @param fslr_den fsLR density (default "32k")
+    #' @return self (invisibly)
+    spaces_all = function(vol_res = "2", fsaverage_den = "10k", fslr_den = "32k") {
+      spaces <- c(
+        paste0("MNI152NLin2009cAsym:res-", vol_res),
+        "MNI152NLin6Asym:res-2",
+        "T1w",
+        "fsnative",
+        paste0("fsaverage:den-", fsaverage_den),
+        paste0("fsLR:den-", fslr_den)
+      )
+      self$output_spaces(spaces)
+      invisible(self)
+    },
+
     # ---- BIDS validation ----
 
     #' @description
@@ -615,6 +667,94 @@ FmriprepPlan <- R6::R6Class(
     },
 
     #' @description
+    #' Discover sessions from BIDS directory
+    #' @param subjects Optional character vector of subject labels to search within
+    #' @return Character vector of unique session labels (without 'ses-' prefix)
+    discover_sessions = function(subjects = NULL) {
+      bd <- self$paths$bids
+      if (is.null(bd)) stop("bids() must be set before discovering sessions.")
+
+      if (is.null(subjects)) subjects <- self$discover_subjects()
+      if (length(subjects) == 0) return(character(0))
+
+      all_sessions <- character(0)
+      for (sub in subjects) {
+        subdir <- file.path(bd, paste0("sub-", sub))
+        if (!dir.exists(subdir)) next
+        dirs <- list.dirs(subdir, full.names = FALSE, recursive = FALSE)
+        sessions <- dirs[grepl("^ses-[A-Za-z0-9]+$", dirs)]
+        sessions <- sub("^ses-", "", sessions)
+        all_sessions <- c(all_sessions, sessions)
+      }
+      sort(unique(all_sessions))
+    },
+
+    #' @description
+    #' Discover tasks from BIDS directory
+    #' @param subjects Optional character vector of subject labels to search within
+    #' @return Character vector of unique task IDs
+    discover_tasks = function(subjects = NULL) {
+      bd <- self$paths$bids
+      if (is.null(bd)) stop("bids() must be set before discovering tasks.")
+
+      if (is.null(subjects)) subjects <- self$discover_subjects()
+      if (length(subjects) == 0) return(character(0))
+
+      all_tasks <- character(0)
+      sep <- "[/\\\\]"
+      is_excluded <- function(p) {
+        grepl(paste0("(^|", sep, ")(derivatives|sourcedata)(", sep, "|$)"), p)
+      }
+      for (sub in subjects) {
+        subdir <- file.path(bd, paste0("sub-", sub))
+        if (!dir.exists(subdir)) next
+        files <- list.files(subdir, recursive = TRUE, full.names = TRUE, pattern = "_bold\\.nii(\\.gz)?$")
+        files <- files[!is_excluded(files)]
+        files <- basename(files)
+
+        files <- files[grepl("(^|_)task-[A-Za-z0-9]+_", files)]
+        if (length(files) == 0) next
+
+        tasks <- sub(".*(?:^|_)task-([A-Za-z0-9]+)_.*", "\\1", files, perl = TRUE)
+        all_tasks <- c(all_tasks, tasks)
+      }
+      sort(unique(all_tasks))
+    },
+
+    #' @description
+    #' Apply combined filters for subjects, sessions, and tasks
+    #' @param subjects Character vector of subject labels (optional)
+    #' @param sessions Character vector of session labels (optional)
+    #' @param tasks Character vector of task IDs (optional)
+    #' @param runs Integer vector of run numbers (optional)
+    #' @return self (invisibly)
+    filter = function(subjects = NULL, sessions = NULL, tasks = NULL, runs = NULL) {
+      if (!is.null(subjects)) {
+        subjects <- unname(vapply(subjects, private$validate_subject_label, character(1),
+                                  context = "filter(subjects)"))
+        self$args[["participant-label"]] <- subjects
+      }
+      if (!is.null(sessions)) {
+        sessions <- unname(vapply(sessions, private$validate_session_label, character(1),
+                                  context = "filter(sessions)"))
+        self$args[["session-label"]] <- sessions
+      }
+      if (!is.null(tasks)) {
+        tasks <- unname(vapply(tasks, private$validate_task_id, character(1),
+                               context = "filter(tasks)"))
+        self$args[["task-id"]] <- tasks
+      }
+      if (!is.null(runs)) {
+        runs <- as.integer(runs)
+        if (any(is.na(runs)) || any(runs < 1L)) {
+          stop("filter(runs): run numbers must be positive integers.")
+        }
+        self$args[["run-label"]] <- runs
+      }
+      invisible(self)
+    },
+
+    #' @description
     #' Check if a subject has been processed
     #' @param sub Subject label (without 'sub-' prefix)
     #' @return Logical
@@ -677,6 +817,70 @@ FmriprepPlan <- R6::R6Class(
         singularity = private$render_singularity(f_args, work_dir),
         stop("Unknown engine type: ", self$engine$type)
       )
+    },
+
+    #' @description
+    #' Split subjects into processing waves (useful for cluster quotas)
+    #' @param size Number of subjects per wave
+    #' @param skip_completed Exclude already-processed subjects
+    #' @return List of character vectors, each containing subject labels for one wave
+    batch_waves = function(size = 10, skip_completed = TRUE) {
+      size <- as.integer(size)
+      if (is.na(size) || size < 1L) stop("batch_waves(): size must be a positive integer.")
+      subs <- self$get_subjects(batch = TRUE, include_completed = !skip_completed)
+      if (length(subs) == 0) return(list())
+
+      n_waves <- ceiling(length(subs) / size)
+      waves <- vector("list", n_waves)
+      for (i in seq_len(n_waves)) {
+        start <- (i - 1) * size + 1
+        end <- min(i * size, length(subs))
+        waves[[i]] <- subs[start:end]
+      }
+      names(waves) <- paste0("wave_", seq_len(n_waves))
+      waves
+    },
+
+    #' @description
+    #' Generate manifests for each processing wave
+    #' @param path_template Path template with \{wave\} placeholder
+    #' @param size Number of subjects per wave
+    #' @param skip_completed Exclude already-processed subjects
+    #' @param format Output format ("tsv" or "csv")
+    #' @param overwrite Overwrite existing files
+    #' @return Character vector of written file paths (invisibly)
+    write_wave_manifests = function(path_template,
+                                    size = 10,
+                                    skip_completed = TRUE,
+                                    format = c("tsv", "csv"),
+                                    overwrite = FALSE) {
+      format <- match.arg(format)
+      waves <- self$batch_waves(size = size, skip_completed = skip_completed)
+      if (length(waves) == 0) {
+        message("No subjects to process.")
+        return(invisible(character(0)))
+      }
+
+      paths <- character(length(waves))
+      original_labels <- self$args[["participant-label"]]
+      on.exit({
+        self$args[["participant-label"]] <- original_labels
+      }, add = TRUE)
+
+      for (i in seq_along(waves)) {
+        wave_path <- gsub("\\{wave\\}", i, path_template)
+        wave_path <- gsub("\\{wave_name\\}", names(waves)[[i]], wave_path)
+
+        self$args[["participant-label"]] <- waves[[i]]
+
+        self$write_manifest(wave_path, format = format, overwrite = overwrite,
+                            include_completed = TRUE)
+
+        paths[[i]] <- wave_path
+      }
+
+      message(sprintf("Wrote %d wave manifests (%d subjects per wave).", length(waves), size))
+      invisible(paths)
     },
 
     # ---- Manifest generation ----
@@ -1145,6 +1349,328 @@ FmriprepPlan <- R6::R6Class(
         stop("engine image not set")
       }
       invisible(TRUE)
+    },
+
+    # ---- Pre-flight checks ----
+
+    #' @description
+    #' Comprehensive dry run: validate everything and show what would happen
+
+    #' @param verbose Print detailed output
+    #' @return List with validation results and sample commands (invisibly)
+    dry_run = function(verbose = TRUE) {
+      results <- list(
+        checks = list(),
+        ok = TRUE,
+        n_subjects = 0L,
+        n_pending = 0L,
+        sample_command = NULL
+      )
+
+      check <- function(name, ok, msg = NULL) {
+        results$checks[[name]] <<- list(ok = ok, msg = msg)
+        if (!ok) results$ok <<- FALSE
+        if (verbose) {
+          symbol <- if (ok) "\u2713" else "\u2717"
+          cat(sprintf("  %s %s", symbol, name))
+          if (!is.null(msg)) cat(sprintf(" (%s)", msg))
+          cat("\n")
+        }
+      }
+
+      if (verbose) cat("Dry Run Validation\n")
+      if (verbose) cat(paste(rep("-", 50), collapse = ""), "\n")
+
+      # BIDS directory
+      bids_ok <- !is.null(self$paths$bids) && dir.exists(self$paths$bids)
+      n_subs <- 0L
+      if (bids_ok) {
+        subs <- tryCatch(self$discover_subjects(), error = function(e) character(0))
+        n_subs <- length(subs)
+      }
+      check("BIDS directory exists", bids_ok,
+            if (bids_ok) sprintf("%d subjects", n_subs) else "not set or missing")
+
+      # Output directory
+      out_ok <- !is.null(self$paths$out)
+      out_exists <- out_ok && dir.exists(self$paths$out)
+      check("Output directory", out_ok,
+            if (!out_ok) "not set"
+            else if (out_exists) "exists"
+            else "will be created")
+
+      # Work directory
+      work_ok <- !is.null(self$paths$work)
+      check("Work directory", work_ok,
+            if (work_ok) self$paths$work else "not set")
+
+      # Engine checks
+      et <- self$engine$type %||% "singularity"
+      if (et == "singularity") {
+        img <- self$engine$image
+        img_ok <- !is.null(img) && (grepl("^[A-Za-z]+://", img) || file.exists(img))
+        runtime <- self$engine$runtime %||% "apptainer"
+        runtime_found <- nzchar(Sys.which(runtime))
+        check(sprintf("Singularity image (%s)", runtime), img_ok && runtime_found,
+              if (!img_ok) "image not set or missing"
+              else if (!runtime_found) sprintf("%s not on PATH", runtime)
+              else basename(img))
+      } else if (et == "docker") {
+        img_ok <- !is.null(self$engine$image) && nzchar(self$engine$image)
+        docker_found <- nzchar(Sys.which("docker"))
+        check("Docker image", img_ok && docker_found,
+              if (!img_ok) "image not set"
+              else if (!docker_found) "docker not on PATH"
+              else self$engine$image)
+      } else if (et == "native") {
+        bin <- self$engine$binary %||% "fmriprep"
+        bin_found <- nzchar(Sys.which(bin))
+        check("fMRIPrep binary", bin_found,
+              if (bin_found) Sys.which(bin) else sprintf("%s not on PATH", bin))
+      }
+
+      # FreeSurfer license
+      fs_license <- self$args[["fs-license-file"]]
+      if (!is.null(fs_license)) {
+        fs_ok <- file.exists(fs_license)
+        check("FreeSurfer license", fs_ok,
+              if (fs_ok) "valid" else "file not found")
+      }
+
+      # TemplateFlow (check if bound)
+      tf_bound <- any(grepl("templateflow|TEMPLATEFLOW", c(self$binds, names(self$env))))
+      tf_env <- nzchar(Sys.getenv("TEMPLATEFLOW_HOME", ""))
+      if (tf_bound || tf_env) {
+        check("TemplateFlow cache", TRUE, "configured")
+      }
+
+      # Subject counts
+      if (bids_ok && n_subs > 0) {
+        results$n_subjects <- n_subs
+        st <- self$subject_status()
+        results$n_pending <- st$pending
+
+        if (verbose) {
+          cat("\n")
+          cat(sprintf("Subjects: %d total | %d completed | %d pending\n",
+                      st$total, st$completed, st$pending))
+        }
+
+        # Generate sample command
+        if (results$ok && st$pending > 0) {
+          pending_subs <- st$subjects[!st$completed_vec]
+          sample_sub <- pending_subs[[1]]
+          results$sample_command <- tryCatch(
+            self$render_for_subject(sample_sub),
+            error = function(e) NULL
+          )
+
+          if (verbose && !is.null(results$sample_command)) {
+            cat("\nSample command (first pending subject):\n")
+            cmd_display <- results$sample_command
+            if (nchar(cmd_display) > 200) {
+              cmd_display <- paste0(substr(cmd_display, 1, 200), "...")
+            }
+            cat(cmd_display, "\n")
+          }
+        }
+      }
+
+      if (verbose) {
+        cat("\n")
+        if (results$ok) {
+          cat("Ready to run!\n")
+        } else {
+          cat("Issues found. Fix errors before running.\n")
+        }
+      }
+
+      invisible(results)
+    },
+
+    #' @description
+    #' Estimate recommended resources based on dataset characteristics
+    #' @param verbose Print recommendations
+    #' @return List with resource recommendations (invisibly)
+    estimate_resources = function(verbose = TRUE) {
+      bd <- self$paths$bids
+      if (is.null(bd) || !dir.exists(bd)) {
+        stop("estimate_resources(): bids() must be set to an existing directory.")
+      }
+
+      subs <- self$discover_subjects()
+      if (length(subs) == 0) {
+        stop("estimate_resources(): no subjects found in BIDS directory.")
+      }
+
+      # Analyze dataset characteristics
+      n_subjects <- length(subs)
+      sessions <- self$discover_sessions(subs[1:min(3, length(subs))])
+      tasks <- self$discover_tasks(subs[1:min(3, length(subs))])
+
+      # Count runs for first few subjects
+      n_runs_sample <- 0L
+      for (sub in subs[1:min(3, length(subs))]) {
+        subdir <- file.path(bd, paste0("sub-", sub))
+        if (dir.exists(subdir)) {
+          bolds <- list.files(subdir, recursive = TRUE, pattern = "_bold\\.nii(\\.gz)?$")
+          n_runs_sample <- n_runs_sample + length(bolds)
+        }
+      }
+      avg_runs <- if (length(subs) >= 3) n_runs_sample / 3 else n_runs_sample / length(subs)
+
+      # Base recommendations (conservative)
+      rec_nprocs <- 8L
+      rec_omp <- 4L
+      rec_mem_mb <- 16000L
+      rec_time <- "12:00:00"
+
+      # Adjust based on runs
+
+      if (avg_runs > 4) {
+        rec_nprocs <- 16L
+        rec_omp <- 8L
+        rec_mem_mb <- 32000L
+        rec_time <- "24:00:00"
+      }
+      if (avg_runs > 8) {
+        rec_mem_mb <- 48000L
+        rec_time <- "36:00:00"
+      }
+
+      # Multi-session datasets need more resources
+      if (length(sessions) > 1) {
+        rec_mem_mb <- as.integer(rec_mem_mb * 1.25)
+        rec_time <- "36:00:00"
+      }
+
+      results <- list(
+        n_subjects = n_subjects,
+        n_sessions = length(sessions),
+        n_tasks = length(tasks),
+        avg_runs_per_subject = round(avg_runs, 1),
+        recommendations = list(
+          nprocs = rec_nprocs,
+          omp_nthreads = rec_omp,
+          mem_mb = rec_mem_mb,
+          time = rec_time
+        )
+      )
+
+      if (verbose) {
+        cat("Dataset Analysis\n")
+        cat(paste(rep("-", 50), collapse = ""), "\n")
+        cat(sprintf("  Subjects: %d\n", n_subjects))
+        cat(sprintf("  Sessions: %d (%s)\n", length(sessions),
+                    if (length(sessions) > 0) paste(sessions, collapse = ", ") else "none"))
+        cat(sprintf("  Tasks: %d (%s)\n", length(tasks),
+                    if (length(tasks) > 0) paste(tasks, collapse = ", ") else "none"))
+        cat(sprintf("  Avg runs/subject: %.1f\n", avg_runs))
+        cat("\n")
+        cat("Recommended Resources\n")
+        cat(paste(rep("-", 50), collapse = ""), "\n")
+        cat(sprintf("  nprocs: %d\n", rec_nprocs))
+        cat(sprintf("  omp_nthreads: %d\n", rec_omp))
+        cat(sprintf("  mem_mb: %d (%.1f GB)\n", rec_mem_mb, rec_mem_mb / 1000))
+        cat(sprintf("  time: %s\n", rec_time))
+        cat("\n")
+        cat("Apply with:\n")
+        cat(sprintf("  plan$nprocs(%d)$omp_nthreads(%d)$mem_mb(%d)\n",
+                    rec_nprocs, rec_omp, rec_mem_mb))
+      }
+
+      invisible(results)
+    },
+
+    # ---- Configuration profiles ----
+
+    #' @description
+    #' Save current configuration as a reusable profile
+    #' @param name Profile name
+    #' @param path Directory to save profile (default: ~/.fmriprepper/profiles/)
+    #' @param overwrite Overwrite existing profile
+    #' @return Path to saved profile (invisibly)
+    save_profile = function(name, path = NULL, overwrite = FALSE) {
+      if (!nzchar(name)) stop("save_profile(): name must be non-empty.")
+      if (!grepl("^[A-Za-z0-9_-]+$", name)) {
+        stop("save_profile(): name must be alphanumeric with underscores/hyphens only.")
+      }
+
+      if (is.null(path)) {
+        path <- file.path(Sys.getenv("HOME"), ".fmriprepper", "profiles")
+      }
+      if (!dir.exists(path)) dir.create(path, recursive = TRUE)
+
+      profile_path <- file.path(path, paste0(name, ".rds"))
+      if (file.exists(profile_path) && !overwrite) {
+        stop("Profile already exists: ", profile_path, "\nUse overwrite=TRUE to replace.")
+      }
+
+      # Save configuration (excluding paths which are project-specific)
+      profile <- list(
+        engine = self$engine,
+        args = self$args,
+        binds = self$binds,
+        env = self$env,
+        created = Sys.time(),
+        version = packageVersion("fmriprepper")
+      )
+
+      saveRDS(profile, profile_path)
+      message("Profile saved: ", profile_path)
+      invisible(profile_path)
+    },
+
+    #' @description
+    #' Load a saved configuration profile
+    #' @param name Profile name
+    #' @param path Directory containing profiles (default: ~/.fmriprepper/profiles/)
+    #' @param merge If TRUE, merge with current config; if FALSE, replace
+    #' @return self (invisibly)
+    load_profile = function(name, path = NULL, merge = TRUE) {
+      if (!nzchar(name)) stop("load_profile(): name must be non-empty.")
+
+      if (is.null(path)) {
+        path <- file.path(Sys.getenv("HOME"), ".fmriprepper", "profiles")
+      }
+
+      profile_path <- file.path(path, paste0(name, ".rds"))
+      if (!file.exists(profile_path)) {
+        stop("Profile not found: ", profile_path)
+      }
+
+      profile <- readRDS(profile_path)
+
+      if (isTRUE(merge)) {
+        # Merge: profile values override current, but keep anything not in profile
+        self$engine <- modifyList(self$engine, profile$engine %||% list())
+        self$args <- modifyList(self$args, profile$args %||% list())
+        self$binds <- unique(c(self$binds, profile$binds %||% character()))
+        self$env <- modifyList(self$env, profile$env %||% list())
+      } else {
+        # Replace: use profile values, keeping only essential structure
+        self$engine <- profile$engine %||% self$engine
+        self$args <- profile$args %||% list()
+        self$binds <- profile$binds %||% character()
+        self$env <- profile$env %||% list()
+      }
+
+      message("Profile loaded: ", name)
+      invisible(self)
+    },
+
+    #' @description
+    #' List available profiles
+    #' @param path Directory containing profiles (default: ~/.fmriprepper/profiles/)
+    #' @return Character vector of profile names
+    list_profiles = function(path = NULL) {
+      if (is.null(path)) {
+        path <- file.path(Sys.getenv("HOME"), ".fmriprepper", "profiles")
+      }
+      if (!dir.exists(path)) return(character(0))
+
+      files <- list.files(path, pattern = "\\.rds$", full.names = FALSE)
+      sub("\\.rds$", "", files)
     }
   ),
 
