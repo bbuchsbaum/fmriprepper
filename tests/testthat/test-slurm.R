@@ -298,3 +298,60 @@ test_that("write_slurm_array script normalizes CRLF when parsing manifest", {
   script_text <- paste(readLines(tmp_script, warn = FALSE), collapse = "\n")
   expect_true(grepl("tr -d \\$'\\\\r'", script_text))
 })
+
+test_that("write_slurm_array supports packed mode to fill a node", {
+  fmriprep_defaults_reset()
+
+  plan <- fmriprep()$
+    engine_native()$
+    bids("/data/bids")$
+    out("/out")$
+    work("/work")$
+    nprocs(25)$
+    participant_labels(sprintf("%02d", 1:5))
+
+  tmp_manifest <- tempfile(fileext = ".tsv")
+  tmp_script <- tempfile(fileext = ".sh")
+  on.exit({
+    unlink(tmp_manifest)
+    unlink(tmp_script)
+  })
+
+  plan$write_manifest(tmp_manifest, format = "tsv")
+  plan$write_slurm_array(tmp_script, manifest_path = tmp_manifest, cpus_per_task = 100, pack = TRUE)
+
+  script <- readLines(tmp_script, warn = FALSE)
+  script_text <- paste(script, collapse = "\n")
+
+  # 5 subjects, 4 per job => 2 array tasks
+  expect_true(any(grepl("#SBATCH --array=1-2", script)))
+  expect_true(grepl("CHUNK_SIZE=4", script_text))
+  expect_true(grepl("PARALLEL=4", script_text))
+  expect_true(grepl("CPUS_PER_SUBJECT=25", script_text))
+  expect_true(grepl("LAUNCHER='srun'", script_text))
+  expect_true(grepl("srun --exclusive", script_text))
+})
+
+test_that("write_slurm_array packed mode requires cpus_per_subject", {
+  fmriprep_defaults_reset()
+
+  plan <- fmriprep()$
+    engine_native()$
+    bids("/data/bids")$
+    out("/out")$
+    work("/work")$
+    participant_labels("01")
+
+  tmp_manifest <- tempfile(fileext = ".tsv")
+  tmp_script <- tempfile(fileext = ".sh")
+  on.exit({
+    unlink(tmp_manifest)
+    unlink(tmp_script)
+  })
+
+  plan$write_manifest(tmp_manifest, format = "tsv")
+  expect_error(
+    plan$write_slurm_array(tmp_script, manifest_path = tmp_manifest, cpus_per_task = 100, pack = TRUE),
+    "cpus_per_subject"
+  )
+})

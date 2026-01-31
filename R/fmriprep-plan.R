@@ -990,6 +990,20 @@ FmriprepPlan <- R6::R6Class(
     #' @param overwrite Overwrite existing file
     #' @param skip_completed Skip completed subjects in script
     #' @param allow_untrusted_manifest If TRUE, allow symlink and group/other-writable manifests (unsafe)
+    #' @param pack If TRUE, each Slurm array task will run multiple subjects
+    #'   (manifest rows) within a single allocation, optionally in parallel.
+    #' @param subjects_per_job Number of subjects (manifest rows) to process per
+    #'   Slurm array task when \code{pack=TRUE}. Default: fill the allocation
+    #'   with one wave of parallel subjects.
+    #' @param parallel_subjects Number of subjects to run concurrently per Slurm
+    #'   array task when \code{pack=TRUE}. Default: floor(cpus_per_task /
+    #'   cpus_per_subject).
+    #' @param cpus_per_subject CPU cores per subject when \code{pack=TRUE} and
+    #'   using \code{launcher="srun"}. Default: plan's \code{nprocs()} value.
+    #' @param launcher How to launch concurrent subjects when \code{pack=TRUE}.
+    #'   "srun" (default) enforces CPU allocation per subject. "parallel" uses
+    #'   GNU parallel (if installed). "background" runs commands in the
+    #'   background without Slurm-enforced CPU binding.
     #' @return path (invisibly)
     write_slurm_array = function(path,
                                  manifest_path,
@@ -1001,12 +1015,19 @@ FmriprepPlan <- R6::R6Class(
                                  log_dir = "logs",
                                  overwrite = FALSE,
                                  skip_completed = TRUE,
-                                 allow_untrusted_manifest = FALSE) {
+                                 allow_untrusted_manifest = FALSE,
+                                 pack = FALSE,
+                                 subjects_per_job = NULL,
+                                 parallel_subjects = NULL,
+                                 cpus_per_subject = NULL,
+                                 launcher = c("srun", "parallel", "background")) {
       manifest_path_in <- manifest_path
       if (!file.exists(manifest_path_in)) stop("Manifest does not exist: ", manifest_path_in)
       if (dir.exists(manifest_path_in)) stop("Manifest path is a directory: ", manifest_path_in)
       if (!isTRUE(allow_untrusted_manifest)) private$assert_secure_file(manifest_path_in, what = "manifest_path")
       manifest_path <- normalizePath(manifest_path_in, mustWork = FALSE)
+
+      launcher <- match.arg(launcher)
 
       job_name <- private$validate_slurm_job_name(job_name, what = "job_name")
       log_dir <- private$validate_slurm_log_dir(log_dir, what = "log_dir")
@@ -1018,17 +1039,67 @@ FmriprepPlan <- R6::R6Class(
       if (is.na(cpus_per_task) || cpus_per_task < 1L) stop("cpus_per_task must be a positive integer.")
 
       n_jobs <- private$slurm_manifest_n_jobs(manifest_path)
-      script <- private$slurm_script_lines(
-        manifest_path = manifest_path,
-        job_name = job_name,
-        cpus_per_task = cpus_per_task,
-        mem = mem,
-        time = time,
-        partition = partition,
-        log_dir = log_dir,
-        skip_completed = skip_completed
-      )
-      script <- sub("#SBATCH --array=1-1", paste0("#SBATCH --array=1-", n_jobs), script, fixed = TRUE)
+      if (!isTRUE(pack)) {
+        script <- private$slurm_script_lines(
+          manifest_path = manifest_path,
+          job_name = job_name,
+          cpus_per_task = cpus_per_task,
+          mem = mem,
+          time = time,
+          partition = partition,
+          log_dir = log_dir,
+          skip_completed = skip_completed
+        )
+        script <- sub("#SBATCH --array=1-1", paste0("#SBATCH --array=1-", n_jobs), script, fixed = TRUE)
+      } else {
+        if (is.null(cpus_per_subject)) cpus_per_subject <- self$args$nprocs
+        cpus_per_subject <- as.integer(cpus_per_subject)
+        if (length(cpus_per_subject) != 1L || is.na(cpus_per_subject) || cpus_per_subject < 1L) {
+          stop("pack=TRUE requires cpus_per_subject (set nprocs() on the plan, or pass cpus_per_subject=...).")
+        }
+
+        if (is.null(parallel_subjects)) {
+          parallel_subjects <- max(1L, as.integer(cpus_per_task %/% cpus_per_subject))
+        }
+        parallel_subjects <- as.integer(parallel_subjects)
+        if (length(parallel_subjects) != 1L || is.na(parallel_subjects) || parallel_subjects < 1L) {
+          stop("parallel_subjects must be a positive integer when pack=TRUE.")
+        }
+
+        if (is.null(subjects_per_job)) subjects_per_job <- parallel_subjects
+        subjects_per_job <- as.integer(subjects_per_job)
+        if (length(subjects_per_job) != 1L || is.na(subjects_per_job) || subjects_per_job < 1L) {
+          stop("subjects_per_job must be a positive integer when pack=TRUE.")
+        }
+        if (parallel_subjects > subjects_per_job) {
+          stop("parallel_subjects must be <= subjects_per_job.")
+        }
+
+        if (identical(launcher, "srun") && parallel_subjects * cpus_per_subject > cpus_per_task) {
+          stop(
+            "Invalid packing config: parallel_subjects * cpus_per_subject (",
+            parallel_subjects, " * ", cpus_per_subject, " = ", parallel_subjects * cpus_per_subject,
+            ") exceeds cpus_per_task (", cpus_per_task, ")."
+          )
+        }
+
+        n_array <- as.integer((n_jobs + subjects_per_job - 1L) %/% subjects_per_job)
+        script <- private$slurm_script_lines_packed(
+          manifest_path = manifest_path,
+          job_name = job_name,
+          cpus_per_task = cpus_per_task,
+          mem = mem,
+          time = time,
+          partition = partition,
+          log_dir = log_dir,
+          skip_completed = skip_completed,
+          subjects_per_job = subjects_per_job,
+          parallel_subjects = parallel_subjects,
+          cpus_per_subject = cpus_per_subject,
+          launcher = launcher
+        )
+        script <- sub("#SBATCH --array=1-1", paste0("#SBATCH --array=1-", n_array), script, fixed = TRUE)
+      }
 
       private$atomic_write_lines(script, path = path, overwrite = overwrite, tmp_prefix = "fmriprepper-slurm-")
       invisible(path)
@@ -2038,6 +2109,184 @@ FmriprepPlan <- R6::R6Class(
         "bash -lc \"$cmd\"",
         ""
       )
+    },
+
+    slurm_script_lines_packed = function(manifest_path,
+                                        job_name,
+                                        cpus_per_task,
+                                        mem,
+                                        time,
+                                        partition,
+                                        log_dir,
+                                        skip_completed,
+                                        subjects_per_job,
+                                        parallel_subjects,
+                                        cpus_per_subject,
+                                        launcher) {
+      part_line <- if (is.null(partition)) "" else paste0("#SBATCH --partition=", partition, "\n")
+      skip_flag <- if (isTRUE(skip_completed)) "true" else "false"
+
+      script <- c(
+        "#!/usr/bin/env bash",
+        paste0("#SBATCH --job-name=", job_name),
+        paste0("#SBATCH --cpus-per-task=", cpus_per_task),
+        paste0("#SBATCH --mem=", mem),
+        paste0("#SBATCH --time=", time),
+        part_line,
+        paste0("#SBATCH --output=", log_dir, "/", job_name, "_%A_%a.out"),
+        paste0("#SBATCH --error=", log_dir, "/", job_name, "_%A_%a.err"),
+        "#SBATCH --array=1-1",
+        "",
+        "set -euo pipefail",
+        "",
+        paste0("MANIFEST=", shQuote(normalizePath(manifest_path, mustWork = FALSE), type = "sh")),
+        paste0("LOGDIR=", shQuote(log_dir, type = "sh")),
+        paste0("CHUNK_SIZE=", as.integer(subjects_per_job)),
+        paste0("PARALLEL=", as.integer(parallel_subjects)),
+        paste0("CPUS_PER_SUBJECT=", as.integer(cpus_per_subject)),
+        paste0("LAUNCHER=", shQuote(launcher, type = "sh")),
+        "",
+        "mkdir -p \"$LOGDIR\"",
+        "",
+        "header=$(head -n 1 \"$MANIFEST\" | tr -d $'\\r')",
+        "IFS=$'\\t' read -r -a cols <<< \"$header\"",
+        "cmd_col=0",
+        "completed_col=0",
+        "subject_col=0",
+        "for i in \"${!cols[@]}\"; do",
+        "  if [ \"${cols[$i]}\" = \"command\" ]; then cmd_col=$((i+1)); fi",
+        "  if [ \"${cols[$i]}\" = \"completed\" ]; then completed_col=$((i+1)); fi",
+        "  if [ \"${cols[$i]}\" = \"subject\" ]; then subject_col=$((i+1)); fi",
+        "done",
+        "if [ \"$cmd_col\" -eq 0 ]; then",
+        "  echo \"ERROR: manifest missing a 'command' column\" >&2",
+        "  echo \"       header columns: ${cols[*]}\" >&2",
+        "  exit 2",
+        "fi",
+        "",
+        "# Data rows are 0-indexed below (header is line 1).",
+        "start=$(( (SLURM_ARRAY_TASK_ID - 1) * CHUNK_SIZE ))",
+        "end=$(( start + CHUNK_SIZE - 1 ))",
+        "",
+        "cmds=()",
+        "subs=()",
+        "idx=0",
+        "while IFS= read -r row; do",
+        "  row=${row//$'\\r'/}",
+        "  if [ -z \"$row\" ]; then continue; fi",
+        "",
+        "  if [ \"$idx\" -lt \"$start\" ]; then",
+        "    idx=$((idx+1))",
+        "    continue",
+        "  fi",
+        "  if [ \"$idx\" -gt \"$end\" ]; then",
+        "    break",
+        "  fi",
+        "",
+        "  IFS=$'\\t' read -r -a fields <<< \"$row\"",
+        "  cmd=${fields[$((cmd_col-1))]-}",
+        "  if [ -z \"$cmd\" ]; then",
+        "    echo \"ERROR: empty command at data row index $idx\" >&2",
+        "    exit 4",
+        "  fi",
+        "  case \"$cmd\" in",
+        "    *$'\\n'*|*$'\\r'*)",
+        "      echo \"ERROR: command contains newline characters\" >&2",
+        "      exit 5",
+        "      ;;",
+        "  esac",
+        "",
+        "  sub=\"\"",
+        "  if [ \"$subject_col\" -ne 0 ]; then",
+        "    sub=${fields[$((subject_col-1))]-}",
+        "  fi",
+        "",
+        paste0("  if ", skip_flag, "; then"),
+        "    if [ \"$completed_col\" -ne 0 ]; then",
+        "      done_flag=${fields[$((completed_col-1))]-}",
+        "      if [ \"$done_flag\" = \"TRUE\" ] || [ \"$done_flag\" = \"true\" ]; then",
+        "        idx=$((idx+1))",
+        "        continue",
+        "      fi",
+        "    fi",
+        "  fi",
+        "",
+        "  cmds+=(\"$cmd\")",
+        "  subs+=(\"$sub\")",
+        "  idx=$((idx+1))",
+        "done < <(tail -n +2 \"$MANIFEST\")",
+        "",
+        "total_rows=$idx",
+        "if [ \"$start\" -ge \"$total_rows\" ]; then",
+        "  echo \"ERROR: no rows for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID (start index $start, total rows $total_rows)\" >&2",
+        "  exit 3",
+        "fi",
+        "",
+        "if [ \"${#cmds[@]}\" -eq 0 ]; then",
+        "  echo \"No commands to run in this chunk (all completed or empty).\"",
+        "  exit 0",
+        "fi",
+        "",
+        "echo \"Packed run: ${#cmds[@]} subject(s) (chunk size=$CHUNK_SIZE, parallel=$PARALLEL, launcher=$LAUNCHER)\"",
+        "",
+        "case \"$LAUNCHER\" in",
+        "  srun)",
+        "    if ! command -v srun >/dev/null 2>&1; then",
+        "      echo \"ERROR: srun not found on PATH (launcher=srun)\" >&2",
+        "      exit 6",
+        "    fi",
+        "    ;;",
+        "  parallel)",
+        "    if ! command -v parallel >/dev/null 2>&1; then",
+        "      echo \"ERROR: GNU parallel not found on PATH (launcher=parallel)\" >&2",
+        "      exit 7",
+        "    fi",
+        "    ;;",
+        "  background)",
+        "    ;;",
+        "  *)",
+        "    echo \"ERROR: unknown launcher: $LAUNCHER\" >&2",
+        "    exit 8",
+        "    ;;",
+        "esac",
+        "",
+        "fail=0",
+        "",
+        "if [ \"$LAUNCHER\" = \"parallel\" ]; then",
+        "  printf '%s\\0' \"${cmds[@]}\" | parallel -0 -j \"$PARALLEL\" --halt now,fail=1 bash -lc {}",
+        "  exit $?",
+        "fi",
+        "",
+        "i=0",
+        "while [ \"$i\" -lt \"${#cmds[@]}\" ]; do",
+        "  batch_end=$(( i + PARALLEL - 1 ))",
+        "  if [ \"$batch_end\" -ge \"${#cmds[@]}\" ]; then batch_end=$(( ${#cmds[@]} - 1 )); fi",
+        "  pids=()",
+        "  for ((j=i; j<=batch_end; j++)); do",
+        "    cmd=\"${cmds[$j]}\"",
+        "    sub=\"${subs[$j]}\"",
+        "    if [ -z \"$sub\" ]; then sub=\"row$((start + j))\"; fi",
+        "    echo \"RUNNING: $sub\"",
+        "    if [ \"$LAUNCHER\" = \"srun\" ]; then",
+        "      srun --exclusive -n 1 -c \"$CPUS_PER_SUBJECT\" bash -lc \"$cmd\" &",
+        "    else",
+        "      bash -lc \"$cmd\" &",
+        "    fi",
+        "    pids+=(\"$!\")",
+        "  done",
+        "",
+        "  for pid in \"${pids[@]}\"; do",
+        "    wait \"$pid\" || fail=1",
+        "  done",
+        "",
+        "  i=$(( batch_end + 1 ))",
+        "done",
+        "",
+        "exit \"$fail\"",
+        ""
+      )
+
+      script
     },
 
     is_template = function(path) {

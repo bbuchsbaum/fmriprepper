@@ -150,6 +150,38 @@ plan$write_slurm_array(
 )
 ```
 
+### Node-packed mode (fill a node with multiple subjects)
+
+Some HPC policies require that each job uses all cores on a single node. In that case,
+you can pack multiple subjects into each array job. For example, on 100-core nodes with
+25 cores per subject:
+
+```{r eval=FALSE}
+plan <- plan$nprocs(25)
+
+plan$write_slurm_array(
+  "fmriprep-packed.sbatch",
+  manifest_path = "fmriprep-manifest.tsv",
+  cpus_per_task = 100,
+  pack = TRUE
+)
+```
+
+By default, `pack=TRUE` computes how many subjects can run concurrently as
+`floor(cpus_per_task / nprocs)` and sets one wave per array job. You can override:
+
+```{r eval=FALSE}
+# Run 8 subjects per job, 4 at a time (two waves per node allocation)
+plan$write_slurm_array(
+  "fmriprep-packed.sbatch",
+  manifest_path = "fmriprep-manifest.tsv",
+  cpus_per_task = 100,
+  pack = TRUE,
+  subjects_per_job = 8,
+  parallel_subjects = 4
+)
+```
+
 Hardening behavior:
 
 - `write_slurm_array()` rejects newline characters and whitespace in `job_name`, `log_dir`, and `partition`.
