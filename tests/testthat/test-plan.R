@@ -157,3 +157,50 @@ test_that("assert_ready fails when container image not set", {
   plan$engine_native()
   expect_silent(plan$assert_ready())
 })
+
+test_that("subject_status always includes completed_vec", {
+  fmriprep_defaults_reset()
+  st <- fmriprep()$subject_status()
+  expect_true("completed_vec" %in% names(st))
+  expect_type(st$completed_vec, "logical")
+})
+
+test_that("can_render is non-throwing and reflects readiness", {
+  fmriprep_defaults_reset()
+  expect_false(fmriprep()$can_render())
+
+  plan <- fmriprep()$
+    engine_native()$
+    bids("/data/bids")$
+    out("/out")$
+    work("/work")
+  expect_true(plan$can_render())
+})
+
+test_that("get_subjects and n_subjects work with explicit labels", {
+  fmriprep_defaults_reset()
+
+  plan <- fmriprep()$participant_labels(c("01", "02"))
+  expect_equal(plan$get_subjects(batch = FALSE), c("01", "02"))
+  expect_equal(plan$n_subjects(batch = FALSE), 2L)
+})
+
+test_that("get_subjects can filter completed subjects when out() is set", {
+  fmriprep_defaults_reset()
+
+  outdir <- tempfile("fmriprepper-out-")
+  dir.create(outdir)
+  on.exit(unlink(outdir, recursive = TRUE))
+
+  file.create(file.path(outdir, "sub-01.html"))
+
+  plan <- fmriprep()$
+    engine_native()$
+    bids("/data/bids")$
+    out(outdir)$
+    work("/work")$
+    participant_labels(c("01", "02"))
+
+  expect_equal(plan$get_subjects(batch = FALSE, include_completed = FALSE), "02")
+  expect_equal(plan$n_subjects(batch = FALSE, include_completed = FALSE), 1L)
+})

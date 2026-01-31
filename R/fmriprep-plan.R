@@ -38,9 +38,9 @@ FmriprepPlan <- R6::R6Class(
       self$env <- d$env %||% list()
 
       # Normalize defaults if present
-      if (!is.null(self$paths$bids)) self$paths$bids <- normalizePath(self$paths$bids, mustWork = FALSE)
-      if (!is.null(self$paths$out)) self$paths$out <- normalizePath(self$paths$out, mustWork = FALSE)
-      if (!is.null(self$paths$work)) self$paths$work <- normalizePath(self$paths$work, mustWork = FALSE)
+      if (!is.null(self$paths$bids)) self$paths$bids <- private$normalize_path(self$paths$bids, what = "bids")
+      if (!is.null(self$paths$out)) self$paths$out <- private$normalize_path(self$paths$out, what = "out")
+      if (!is.null(self$paths$work)) self$paths$work <- private$normalize_path(self$paths$work, what = "work")
 
       invisible(self)
     },
@@ -50,8 +50,7 @@ FmriprepPlan <- R6::R6Class(
     #' @param ... Ignored
     print = function(...) {
       cat("<FmriprepPlan>\n")
-      cat("
-engine :", self$engine$type, "\n")
+      cat("  engine :", self$engine$type, "\n")
       if (!is.null(self$engine$image)) cat("  image  :", self$engine$image, "\n")
       if (!is.null(self$engine$runtime) && self$engine$type == "singularity") cat("  runtime:", self$engine$runtime, "\n")
       if (!is.null(self$engine$binary) && self$engine$type == "native") cat("  binary :", self$engine$binary, "\n")
@@ -59,6 +58,13 @@ engine :", self$engine$type, "\n")
       cat("  bids   :", self$paths$bids %||% "<unset>", "\n")
       cat("  out    :", self$paths$out %||% "<unset>", "\n")
       cat("  work   :", self$paths$work %||% "<unset>", "\n")
+
+      cat("  ready  :", if (self$can_render()) "TRUE" else "FALSE", "\n")
+
+      if (!is.null(self$args$nprocs)) cat("  nprocs :", self$args$nprocs, "\n")
+      if (!is.null(self$args[["omp-nthreads"]])) cat("  omp    :", self$args[["omp-nthreads"]], "\n")
+      if (!is.null(self$args$mem)) cat("  mem_mb :", self$args$mem, "\n")
+      if (!is.null(self$args[["output-spaces"]])) cat("  spaces :", paste(self$args[["output-spaces"]], collapse = ", "), "\n")
 
       st <- self$subject_status()
       if (!is.null(st) && st$total > 0) {
@@ -82,7 +88,15 @@ engine :", self$engine$type, "\n")
         }
       }
 
-      if (length(subs) == 0) return(list(total = 0L, completed = 0L, pending = 0L, subjects = character(0)))
+      if (length(subs) == 0) {
+        return(list(
+          total = 0L,
+          completed = 0L,
+          pending = 0L,
+          subjects = character(0),
+          completed_vec = logical(0)
+        ))
+      }
 
       completed_vec <- if (!is.null(self$paths$out)) {
         vapply(subs, self$is_completed, logical(1))
@@ -103,6 +117,66 @@ engine :", self$engine$type, "\n")
       )
     },
 
+    #' @description
+    #' Get subject labels
+    #' @param batch Auto-discover subjects if TRUE and participant_labels() not set
+    #' @param include_completed If FALSE, drop completed subjects (requires out() to be set)
+    #' @return Character vector of subject labels (without 'sub-' prefix)
+    get_subjects = function(batch = TRUE, include_completed = TRUE) {
+      subs <- self$args[["participant-label"]]
+      if (is.null(subs) && isTRUE(batch)) subs <- self$discover_subjects()
+      if (is.null(subs)) subs <- character(0)
+      subs <- unname(as.character(subs))
+
+      if (!isTRUE(include_completed) && !is.null(self$paths$out) && length(subs)) {
+        done <- vapply(subs, self$is_completed, logical(1))
+        subs <- subs[!done]
+      }
+
+      subs
+    },
+
+    #' @description
+    #' Number of subjects in plan
+    #' @param batch Auto-discover subjects if TRUE and participant_labels() not set
+    #' @param include_completed If FALSE, drop completed subjects (requires out() to be set)
+    #' @return Integer
+    n_subjects = function(batch = TRUE, include_completed = TRUE) {
+      length(self$get_subjects(batch = batch, include_completed = include_completed))
+    },
+
+    #' @description
+    #' Non-throwing readiness check for rendering commands
+    #' @return TRUE if plan can render commands, otherwise FALSE
+    can_render = function() {
+      ok <- tryCatch({
+        self$assert_ready()
+        TRUE
+      }, error = function(e) FALSE)
+      isTRUE(ok)
+    },
+
+    #' @description
+    #' Return a compact summary of the plan
+    #' @param batch Auto-discover subjects if TRUE and participant_labels() not set
+    #' @param include_completed If FALSE, count only pending subjects (requires out() to be set)
+    #' @return Named list (invisibly)
+    summarize = function(batch = TRUE, include_completed = TRUE) {
+      st <- if (isTRUE(batch)) self$subject_status() else list(total = self$n_subjects(batch = FALSE, include_completed = include_completed))
+      invisible(list(
+        ready = self$can_render(),
+        engine = self$engine$type,
+        image = self$engine$image %||% NA_character_,
+        runtime = self$engine$runtime %||% NA_character_,
+        bids = self$paths$bids %||% NA_character_,
+        out = self$paths$out %||% NA_character_,
+        work = self$paths$work %||% NA_character_,
+        subjects_total = st$total %||% NA_integer_,
+        subjects_completed = st$completed %||% NA_integer_,
+        subjects_pending = st$pending %||% NA_integer_
+      ))
+    },
+
     # ---- Fluent path setters ----
 
     #' @description
@@ -110,7 +184,7 @@ engine :", self$engine$type, "\n")
     #' @param path Path to BIDS dataset root
     #' @return self (invisibly)
     bids = function(path) {
-      self$paths$bids <- normalizePath(path, mustWork = FALSE)
+      self$paths$bids <- private$normalize_path(path, what = "bids")
       invisible(self)
     },
 
@@ -119,7 +193,7 @@ engine :", self$engine$type, "\n")
     #' @param path Path for fMRIPrep derivatives output
     #' @return self (invisibly)
     out = function(path) {
-      self$paths$out <- normalizePath(path, mustWork = FALSE)
+      self$paths$out <- private$normalize_path(path, what = "out")
       invisible(self)
     },
 
@@ -128,7 +202,7 @@ engine :", self$engine$type, "\n")
     #' @param path Path for fMRIPrep working directory
     #' @return self (invisibly)
     work = function(path) {
-      self$paths$work <- normalizePath(path, mustWork = FALSE)
+      self$paths$work <- private$normalize_path(path, what = "work")
       invisible(self)
     },
 
@@ -252,7 +326,7 @@ engine :", self$engine$type, "\n")
     #' @param path Path to license file
     #' @return self (invisibly)
     fs_license = function(path) {
-      self$args[["fs-license-file"]] <- normalizePath(path, mustWork = FALSE)
+      self$args[["fs-license-file"]] <- private$normalize_path(path, what = "fs-license-file")
       invisible(self)
     },
 
@@ -261,7 +335,7 @@ engine :", self$engine$type, "\n")
     #' @param path Path to subjects directory
     #' @return self (invisibly)
     fs_subjects_dir = function(path) {
-      self$args[["fs-subjects-dir"]] <- normalizePath(path, mustWork = FALSE)
+      self$args[["fs-subjects-dir"]] <- private$normalize_path(path, what = "fs-subjects-dir")
       invisible(self)
     },
 
@@ -334,7 +408,7 @@ engine :", self$engine$type, "\n")
     #' @param container_path Path inside container
     #' @return self (invisibly)
     templateflow_home = function(host_path, container_path = "/home/fmriprep/.cache/templateflow") {
-      host_path <- normalizePath(host_path, mustWork = FALSE)
+      host_path <- private$normalize_path(host_path, what = "templateflow_home(host_path)")
       self$bind(paste0(host_path, ":", container_path))
       self$env$SINGULARITYENV_TEMPLATEFLOW_HOME <- container_path
       self$env$APPTAINERENV_TEMPLATEFLOW_HOME <- container_path
@@ -380,7 +454,7 @@ engine :", self$engine$type, "\n")
       if (isTRUE(bind_templateflow_from_env) && identical(self$engine$type, "singularity")) {
         host_tf <- Sys.getenv("TEMPLATEFLOW_HOME", "")
         if (nzchar(host_tf) && dir.exists(host_tf)) {
-          host_tf <- normalizePath(host_tf, mustWork = FALSE)
+          host_tf <- private$normalize_path(host_tf, what = "TEMPLATEFLOW_HOME")
           self$bind(paste0(host_tf, ":/templateflow"))
           self$env$SINGULARITYENV_TEMPLATEFLOW_HOME <- "/templateflow"
           self$env$APPTAINERENV_TEMPLATEFLOW_HOME <- "/templateflow"
@@ -990,7 +1064,7 @@ engine :", self$engine$type, "\n")
           for (b in self$binds) {
             host <- sub(":.*$", "", b)
             host <- path.expand(host)
-            host <- normalizePath(host, mustWork = FALSE)
+            host <- private$normalize_path(host, what = "bind host path")
             if (!file.exists(host) && !dir.exists(host)) {
               add_warn("Bind host path does not exist: ", host, "  (from bind spec: ", b, ")")
             }
@@ -1073,6 +1147,14 @@ engine :", self$engine$type, "\n")
 
   private = list(
     sh = function(x) shQuote(x, type = "sh"),
+
+    normalize_path = function(path, what = "path") {
+      if (length(path) != 1 || is.na(path)) stop(what, " must be a single, non-NA string.")
+      path <- as.character(path)
+      if (!nzchar(path)) stop(what, " must be non-empty.")
+      path <- path.expand(path)
+      normalizePath(path, mustWork = FALSE)
+    },
 
     assert_no_newlines = function(x, what = "value") {
       if (length(x) != 1 || is.na(x)) stop(what, " must be a single, non-NA string.")
