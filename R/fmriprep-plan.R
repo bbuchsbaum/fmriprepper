@@ -213,7 +213,8 @@ FmriprepPlan <- R6::R6Class(
     #' @param binary Path to fmriprep binary
     #' @return self (invisibly)
     engine_native = function(binary = "fmriprep") {
-      self$engine <- utils::modifyList(self$engine, list(type = "native", binary = binary))
+      self$engine <- list(type = "native", binary = binary, image = NULL,
+                          docker_wrapper = NULL, runtime = NULL)
       invisible(self)
     },
 
@@ -223,7 +224,8 @@ FmriprepPlan <- R6::R6Class(
     #' @param wrapper_binary Path to fmriprep-docker wrapper
     #' @return self (invisibly)
     engine_docker = function(image = "nipreps/fmriprep:latest", wrapper_binary = "fmriprep-docker") {
-      self$engine <- utils::modifyList(self$engine, list(type = "docker", image = image, docker_wrapper = wrapper_binary))
+      self$engine <- list(type = "docker", image = image, docker_wrapper = wrapper_binary,
+                          binary = NULL, runtime = NULL)
       invisible(self)
     },
 
@@ -234,7 +236,8 @@ FmriprepPlan <- R6::R6Class(
     #' @return self (invisibly)
     engine_singularity = function(image, runtime = c("apptainer", "singularity")) {
       runtime <- match.arg(runtime)
-      self$engine <- utils::modifyList(self$engine, list(type = "singularity", image = image, runtime = runtime))
+      self$engine <- list(type = "singularity", image = image, runtime = runtime,
+                          binary = NULL, docker_wrapper = NULL)
       invisible(self)
     },
 
@@ -310,9 +313,14 @@ FmriprepPlan <- R6::R6Class(
     #' @description
     #' Set output spaces
     #' @param x Character vector of output space specifications
+    #' @param append If TRUE, append to existing spaces rather than replacing them
     #' @return self (invisibly)
-    output_spaces = function(x) {
-      self$args[["output-spaces"]] <- as.character(x)
+    output_spaces = function(x, append = FALSE) {
+      x <- as.character(x)
+      if (isTRUE(append) && !is.null(self$args[["output-spaces"]])) {
+        x <- unique(c(self$args[["output-spaces"]], x))
+      }
+      self$args[["output-spaces"]] <- x
       invisible(self)
     },
 
@@ -369,6 +377,9 @@ FmriprepPlan <- R6::R6Class(
     #' @return self (invisibly)
     set = function(flag, value = TRUE) {
       flag <- sub("^--", "", flag)
+      if (!grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", flag)) {
+        stop("set(): invalid flag name: ", flag, " (expected only letters, digits, hyphens, and underscores).")
+      }
       self$args[[flag]] <- value
       invisible(self)
     },
@@ -491,8 +502,8 @@ FmriprepPlan <- R6::R6Class(
     #' Set volumetric output spaces (MNI152NLin2009cAsym at 2mm)
     #' @param res Resolution string (default "2")
     #' @return self (invisibly)
-    spaces_volumetric = function(res = "2") {
-      self$output_spaces(paste0("MNI152NLin2009cAsym:res-", res))
+    spaces_volumetric = function(res = "2", append = TRUE) {
+      self$output_spaces(paste0("MNI152NLin2009cAsym:res-", res), append = append)
       invisible(self)
     },
 
@@ -501,20 +512,20 @@ FmriprepPlan <- R6::R6Class(
     #' @param fsaverage_den Density for fsaverage (default "10k")
     #' @param fslr_den Density for fsLR (default "32k")
     #' @return self (invisibly)
-    spaces_surface = function(fsaverage_den = "10k", fslr_den = "32k") {
+    spaces_surface = function(fsaverage_den = "10k", fslr_den = "32k", append = TRUE) {
       spaces <- c(
         paste0("fsaverage:den-", fsaverage_den),
         paste0("fsLR:den-", fslr_den)
       )
-      self$output_spaces(spaces)
+      self$output_spaces(spaces, append = append)
       invisible(self)
     },
 
     #' @description
     #' Set native space outputs (T1w and fsnative)
     #' @return self (invisibly)
-    spaces_native = function() {
-      self$output_spaces(c("T1w", "fsnative"))
+    spaces_native = function(append = TRUE) {
+      self$output_spaces(c("T1w", "fsnative"), append = append)
       invisible(self)
     },
 
@@ -533,7 +544,7 @@ FmriprepPlan <- R6::R6Class(
         paste0("fsaverage:den-", fsaverage_den),
         paste0("fsLR:den-", fslr_den)
       )
-      self$output_spaces(spaces)
+      self$output_spaces(spaces, append = FALSE)
       invisible(self)
     },
 
@@ -1401,10 +1412,16 @@ FmriprepPlan <- R6::R6Class(
         stop("To run(), please install processx (or implement your own system2 runner).")
       }
 
+      # NOTE: bash -lc loads login shell so conda/module environments are available.
+      # Use bash -c if deterministic execution without user profile is preferred.
       if (parallel <= 1L) {
         for (cmd in cmds) processx::run("bash", c("-lc", cmd), echo = TRUE, error_on_status = TRUE)
       } else {
         if (!requireNamespace("parallel", quietly = TRUE)) stop("parallel package missing.")
+        if (.Platform$OS.type == "windows") {
+          warning("run(parallel>1): mclapply does not support forking on Windows; running sequentially.",
+                  call. = FALSE, immediate. = TRUE)
+        }
         parallel::mclapply(cmds, function(cmd) {
           processx::run("bash", c("-lc", cmd), echo = TRUE, error_on_status = TRUE)
         }, mc.cores = parallel)
@@ -1714,14 +1731,26 @@ FmriprepPlan <- R6::R6Class(
         stop("Profile not found: ", profile_path)
       }
 
-      profile <- readRDS(profile_path)
+      profile <- tryCatch(
+        readRDS(profile_path),
+        error = function(e) stop("Failed to load profile (file may be corrupted): ", e$message, call. = FALSE)
+      )
+      if (!is.list(profile)) {
+        stop("Invalid profile format: expected a list, got ", paste(class(profile), collapse = "/"), call. = FALSE)
+      }
+      allowed <- c("engine", "args", "binds", "env", "created", "version")
+      unknown <- setdiff(names(profile), allowed)
+      if (length(unknown) > 0) {
+        stop("Profile contains unexpected fields (possible tampering): ",
+             paste(unknown, collapse = ", "), call. = FALSE)
+      }
 
       if (isTRUE(merge)) {
         # Merge: profile values override current, but keep anything not in profile
-        self$engine <- modifyList(self$engine, profile$engine %||% list())
-        self$args <- modifyList(self$args, profile$args %||% list())
+        self$engine <- utils::modifyList(self$engine, profile$engine %||% list())
+        self$args <- utils::modifyList(self$args, profile$args %||% list())
         self$binds <- unique(c(self$binds, profile$binds %||% character()))
-        self$env <- modifyList(self$env, profile$env %||% list())
+        self$env <- utils::modifyList(self$env, profile$env %||% list())
       } else {
         # Replace: use profile values, keeping only essential structure
         self$engine <- profile$engine %||% self$engine
@@ -1756,6 +1785,10 @@ FmriprepPlan <- R6::R6Class(
       if (length(path) != 1 || is.na(path)) stop(what, " must be a single, non-NA string.")
       path <- as.character(path)
       if (!nzchar(path)) stop(what, " must be non-empty.")
+      if (grepl("[\r\n]", path)) stop(what, " must not contain newlines.")
+      if (grepl("(^|/|\\\\)\\.\\.(/|\\\\|$)", path)) {
+        stop(what, " must not contain '..' path traversal components.")
+      }
       path <- path.expand(path)
       normalizePath(path, mustWork = FALSE)
     },
@@ -1840,6 +1873,11 @@ FmriprepPlan <- R6::R6Class(
     json_escape = function(x) {
       x <- gsub("\\\\", "\\\\\\\\", x)
       x <- gsub("\"", "\\\\\"", x)
+      x <- gsub("\n", "\\\\n", x)
+      x <- gsub("\r", "\\\\r", x)
+      x <- gsub("\t", "\\\\t", x)
+      x <- gsub("\b", "\\\\b", x)
+      x <- gsub("\f", "\\\\f", x)
       x
     },
 
@@ -1862,8 +1900,17 @@ FmriprepPlan <- R6::R6Class(
         return(paste0("[", paste(vals, collapse = ","), "]"))
       }
 
-      if (is.logical(x)) return(ifelse(isTRUE(x), "true", "false"))
-      if (is.numeric(x) || is.integer(x)) return(as.character(x))
+      if (is.logical(x)) {
+        vals <- ifelse(is.na(x), "null", ifelse(x, "true", "false"))
+        if (length(vals) == 1L) return(vals)
+        return(paste0("[", paste(vals, collapse = ","), "]"))
+      }
+      if (is.numeric(x) || is.integer(x)) {
+        vals <- ifelse(is.na(x) | is.nan(x), "null",
+                       ifelse(is.infinite(x), "null", as.character(x)))
+        if (length(vals) == 1L) return(vals)
+        return(paste0("[", paste(vals, collapse = ","), "]"))
+      }
 
       if (is.character(x)) {
         if (length(x) == 1L) return(paste0("\"", private$json_escape(x), "\""))
